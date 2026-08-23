@@ -598,11 +598,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m2, cmd
 
 	case prevTrackMsg:
-		// 上一首（首页 , 键 / ⏮ 按钮）：手动操作重置重试预算并解除删除解耦标记
+		// 上一首（Ctrl+← 与首页 , 键共用）：切歌不切页。
 		if tr, ok := m.queue.Prev(); ok {
 			m.retryCount = 0
 			m.queueSkip = false
-			m.current = pageHome
 			m2, cmd := m.beginPlay(tr)
 			m2.refreshPreload() // 切歌后重算预加载目标（返回副本上生效）
 			return m2, cmd
@@ -610,11 +609,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case nextTrackMsg:
-		// 下一首（首页 . 键 / ⏭ 按钮）：同上
+		// 下一首（Ctrl+→ 与首页 . 键共用）：切歌不切页。
 		if tr, ok := m.queue.Next(); ok {
 			m.retryCount = 0
 			m.queueSkip = false
-			m.current = pageHome
 			m2, cmd := m.beginPlay(tr)
 			m2.refreshPreload() // 切歌后重算预加载目标（返回副本上生效）
 			return m2, cmd

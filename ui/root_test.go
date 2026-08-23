@@ -562,6 +562,49 @@ func TestCtrlArrowGlobalPrevNext(t *testing.T) {
 	}
 }
 
+// prevTrackMsg/nextTrackMsg 切歌不切页（Ctrl+←/→ 与首页 ,/. 共用此消息）。
+// 回归：曾在处理里写 m.current = pageHome，非首页按 Ctrl+左右会被拉回首页。
+func TestPrevNextTrackMessagesStayOnCurrentPage(t *testing.T) {
+	fp := newFakePlayer()
+	m := newTestModel(t, fp, &fakeSearchAdapter{}, nil)
+	m, cmd := m.startPlay(testTrack("t1"))
+	_ = execCmds(cmd)
+	m, _ = update(m, trackAppendMsg{track: testTrack("t2")})
+	m, _ = update(m, trackAppendMsg{track: testTrack("t3")})
+	m, _ = update(m, tea.KeyPressMsg{Code: tea.KeyTab}) // 首页 → 队列
+	if m.current != pageQueue {
+		t.Fatalf("前置: current=%v, want pageQueue", m.current)
+	}
+
+	// 完整按键路径：Ctrl+Right → nextTrackMsg → 消费后仍留在队列
+	got, cmd := update(m, tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModCtrl})
+	msgs := execCmds(cmd)
+	if len(msgs) != 1 {
+		t.Fatalf("Ctrl+Right 消息数 = %d, want 1", len(msgs))
+	}
+	got, _ = update(got, msgs[0])
+	if got.current != pageQueue {
+		t.Errorf("Ctrl+Right 切歌后不应跳首页: current=%v, want pageQueue", got.current)
+	}
+	if fp.lastPlayed() != testTrack("t2").URL {
+		t.Errorf("Ctrl+Right 应切到 t2: lastPlayed=%q", fp.lastPlayed())
+	}
+
+	// Ctrl+Left → prevTrackMsg → 回到 t1，仍留在队列
+	got, cmd = update(got, tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModCtrl})
+	msgs = execCmds(cmd)
+	if len(msgs) != 1 {
+		t.Fatalf("Ctrl+Left 消息数 = %d, want 1", len(msgs))
+	}
+	got, _ = update(got, msgs[0])
+	if got.current != pageQueue {
+		t.Errorf("Ctrl+Left 切歌后不应跳首页: current=%v, want pageQueue", got.current)
+	}
+	if fp.lastPlayed() != testTrack("t1").URL {
+		t.Errorf("Ctrl+Left 应切回 t1: lastPlayed=%q", fp.lastPlayed())
+	}
+}
+
 func TestShiftTabSwitchesPagesReverse(t *testing.T) {
 	fp := newFakePlayer()
 	m := newTestModel(t, fp, &fakeSearchAdapter{}, nil)
