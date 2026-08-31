@@ -11,8 +11,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"music-tui/logger"
 	"music-tui/model"
 	"music-tui/search"
+	"music-tui/searchhistory"
 )
 
 // searchState 搜索页状态。
@@ -54,9 +56,14 @@ type searchModel struct {
 	results []model.Track
 
 	width, height int
+
+	hist         *searchhistory.Store
+	histEntries  []string
+	histFiltered []string
+	histIdx      int
 }
 
-func newSearchModel(adapter search.SearchAdapter) searchModel {
+func newSearchModel(adapter search.SearchAdapter, hist *searchhistory.Store) searchModel {
 	delegate := list.NewDefaultDelegate()
 	delegate.ShowDescription = false // 单行条目（标题 - 作者 · 时长）
 	delegate.Styles.NormalTitle = delegate.Styles.NormalTitle.Foreground(lipgloss.Color("252"))
@@ -76,12 +83,64 @@ func newSearchModel(adapter search.SearchAdapter) searchModel {
 	ti.CharLimit = 120
 	ti.Focus()
 
-	return searchModel{
+	m := searchModel{
 		adapter: adapter,
 		input:   ti,
 		list:    l,
 		spinner: spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(lipgloss.NewStyle().Foreground(lipgloss.Color("63")))),
 		state:   searchIdle,
+		hist:    hist,
+		histIdx: -1,
+	}
+	if hist != nil {
+		m.histEntries = hist.Entries()
+	} else {
+		m.histEntries = nil
+	}
+	m.applyHistoryFilter()
+	return m
+}
+
+// setHistoryEntries 供外部刷新使用：NewModel 已通过 newSearchModel 初始化历史，
+// 此函数保留用于外部（如测试或重载）刷新历史条目，避免被判死代码。
+func (s searchModel) setHistoryEntries(entries []string) searchModel {
+	s.histEntries = append([]string(nil), entries...)
+	s.applyHistoryFilter()
+	return s
+}
+
+func (s *searchModel) applyHistoryFilter() {
+	kw := s.input.Value()
+	var out []string
+	for _, e := range s.histEntries {
+		if filterMatches(kw, e) {
+			out = append(out, e)
+		}
+	}
+	// 尽量按值保持选中
+	var oldVal string
+	if s.histIdx >= 0 && s.histIdx < len(s.histFiltered) {
+		oldVal = s.histFiltered[s.histIdx]
+	}
+	s.histFiltered = out
+	if oldVal != "" {
+		for i, v := range s.histFiltered {
+			if v == oldVal {
+				s.histIdx = i
+				return
+			}
+		}
+	}
+	// clamp
+	if len(s.histFiltered) == 0 {
+		s.histIdx = -1
+		return
+	}
+	if s.histIdx >= len(s.histFiltered) {
+		s.histIdx = len(s.histFiltered) - 1
+	}
+	if s.histIdx < -1 {
+		s.histIdx = -1
 	}
 }
 
@@ -105,6 +164,148 @@ func (s searchModel) selectedTrack() (model.Track, bool) {
 func (s searchModel) Update(msg tea.Msg) (searchModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
+		// searchIdle 时历史交互优先
+		if s.state == searchIdle {
+			switch msg.String() {
+			case "up":
+				if len(s.histFiltered) > 0 {
+					if s.histIdx == -1 {
+						s.histIdx = len(s.histFiltered) - 1
+					} else {
+						s.histIdx--
+						if s.histIdx < 0 {
+							s.histIdx = len(s.histFiltered) - 1
+						}
+					}
+				}
+				return s, nil
+			case "down":
+				if len(s.histFiltered) > 0 {
+					if s.histIdx == -1 {
+						s.histIdx = 0
+					} else {
+						s.histIdx++
+						if s.histIdx >= len(s.histFiltered) {
+							s.histIdx = 0
+						}
+					}
+				}
+				return s, nil
+			case "d":
+				if s.histIdx >= 0 && s.histIdx < len(s.histFiltered) {
+					query := s.histFiltered[s.histIdx]
+					if s.hist != nil {
+						if err := s.hist.Remove(query); err != nil {
+							logger.Warn("搜索历史持久化失败: %v", err)
+						}
+						s.histEntries = s.hist.Entries()
+					} else {
+						// 本地移除
+						out := make([]string, 0, len(s.histEntries))
+						for _, e := range s.histEntries {
+							if e != query {
+								out = append(out, e)
+							}
+						}
+						s.histEntries = out
+					}
+					s.applyHistoryFilter()
+					if len(s.histFiltered) == 0 {
+						s.histIdx = -1
+					} else if s.histIdx >= len(s.histFiltered) {
+						s.histIdx = len(s.histFiltered) - 1
+					}
+					return s, nil
+				}
+				// 无选中时 d 作为输入字符处理，下方 typing 分支会消费
+				break
+			case "c":
+				if s.histIdx >= 0 && s.histIdx < len(s.histFiltered) {
+					if s.hist != nil {
+						if err := s.hist.Clear(); err != nil {
+							logger.Warn("搜索历史持久化失败: %v", err)
+						}
+						s.histEntries = s.hist.Entries()
+					} else {
+						s.histEntries = nil
+					}
+					s.histFiltered = nil
+					s.histIdx = -1
+					return s, nil
+				}
+				break
+			case "esc":
+				if s.input.Value() != "" {
+					s.input.SetValue("")
+					s.histIdx = -1
+					s.applyHistoryFilter()
+					return s, nil
+				}
+				return s, nil
+			case "enter":
+				if s.typing() {
+					var query string
+					if s.histIdx >= 0 && s.histIdx < len(s.histFiltered) {
+						query = s.histFiltered[s.histIdx]
+						s.input.SetValue(query)
+					} else {
+						query = strings.TrimSpace(s.input.Value())
+						if query == "" {
+							return s, nil
+						}
+					}
+					// 同步持久化
+					if s.hist != nil {
+						if err := s.hist.Add(query); err != nil {
+							logger.Warn("搜索历史持久化失败: %v", err)
+						}
+						s.histEntries = s.hist.Entries()
+					} else {
+						// 本地维护：去重后置顶，最多 MaxEntries
+						q := strings.TrimSpace(query)
+						if q != "" {
+							out := []string{q}
+							for _, e := range s.histEntries {
+								if e != q {
+									out = append(out, e)
+								}
+							}
+							if len(out) > searchhistory.MaxEntries {
+								out = out[:searchhistory.MaxEntries]
+							}
+							s.histEntries = out
+						}
+					}
+					s.histIdx = -1
+					s.applyHistoryFilter()
+					s.state = searchLoading
+					s.err = ""
+					return s, s.doSearch(query)
+				}
+				// 非 typing 的 enter 在 idle 不应该出现（已聚焦），忽略
+				return s, nil
+			case "left", "right":
+				// 交给 textinput 处理光标
+				break
+			}
+			// 普通 typing 输入：交给 input 并重算过滤
+			if s.typing() {
+				oldVal := s.input.Value()
+				var cmd tea.Cmd
+				s.input, cmd = s.input.Update(msg)
+				newVal := s.input.Value()
+				if oldVal != newVal {
+					s.histIdx = -1
+					s.applyHistoryFilter()
+				}
+				return s, cmd
+			}
+			// fallback：非 typing 时交给 list（idle 理论上 typing 恒 true）
+			var cmd tea.Cmd
+			s.list, cmd = s.list.Update(msg)
+			return s, cmd
+		}
+		// 非 idle（loading/done）保持原有逻辑
 		switch msg.String() {
 		case "enter":
 			if s.state == searchLoading {
@@ -115,6 +316,28 @@ func (s searchModel) Update(msg tea.Msg) (searchModel, tea.Cmd) {
 				if query == "" {
 					return s, nil
 				}
+				if s.hist != nil {
+					if err := s.hist.Add(query); err != nil {
+						logger.Warn("搜索历史持久化失败: %v", err)
+					}
+					s.histEntries = s.hist.Entries()
+				} else {
+					q := strings.TrimSpace(query)
+					if q != "" {
+						out := []string{q}
+						for _, e := range s.histEntries {
+							if e != q {
+								out = append(out, e)
+							}
+						}
+						if len(out) > searchhistory.MaxEntries {
+							out = out[:searchhistory.MaxEntries]
+						}
+						s.histEntries = out
+					}
+				}
+				s.histIdx = -1
+				s.applyHistoryFilter()
 				s.state = searchLoading
 				s.err = ""
 				return s, s.doSearch(query)
@@ -127,11 +350,9 @@ func (s searchModel) Update(msg tea.Msg) (searchModel, tea.Cmd) {
 			}
 			return s, nil
 		case "p":
-			// 输入框聚焦时 p 是输入字符（走下方 typing 分支插入）
 			if s.typing() {
 				break
 			}
-			// 列表选中项 → 播放（与 Enter 同义，替换语义）
 			if s.state == searchDone && len(s.results) > 0 {
 				if item, ok := s.list.SelectedItem().(trackItem); ok {
 					return s, emitTrackSelected(item.track)
@@ -140,8 +361,6 @@ func (s searchModel) Update(msg tea.Msg) (searchModel, tea.Cmd) {
 			return s, nil
 		case "esc":
 			if !s.typing() {
-				// 从结果/空结果态退回输入框：清空结果列表，回到干净的未搜索态
-				// （输入框文字保留，可直接 Enter 重新搜索）。
 				s.state = searchIdle
 				s.err = ""
 				s.results = nil
@@ -152,6 +371,7 @@ func (s searchModel) Update(msg tea.Msg) (searchModel, tea.Cmd) {
 		}
 	}
 	if s.typing() {
+		// 非 idle 的 typing 分支（loading/done 时输入框可能聚焦：失败后）
 		var cmd tea.Cmd
 		s.input, cmd = s.input.Update(msg)
 		return s, cmd
@@ -215,8 +435,61 @@ func (s searchModel) view() string {
 	sb.WriteString(s.input.View())
 	sb.WriteString("\n\n")
 	switch s.state {
-	// case searchIdle:
-	// 	sb.WriteString(lipgloss.NewStyle().Faint(true).Render("输入关键词后按 Enter 搜索"))
+	case searchIdle:
+		if len(s.histFiltered) == 0 {
+			if strings.TrimSpace(s.input.Value()) == "" {
+				// 无历史
+				if len(s.histEntries) == 0 {
+					sb.WriteString(lipgloss.NewStyle().Faint(true).Render("暂无搜索历史"))
+				} else {
+					sb.WriteString(lipgloss.NewStyle().Faint(true).Render("无匹配历史"))
+				}
+			} else {
+				sb.WriteString(lipgloss.NewStyle().Faint(true).Render("无匹配历史"))
+			}
+		} else {
+			n := len(s.histFiltered)
+			start, end := 0, n
+			if n > 10 {
+				if s.histIdx == -1 {
+					start, end = 0, 10
+				} else {
+					start = s.histIdx - 4
+					if start < 0 {
+						start = 0
+					}
+					if start > n-10 {
+						start = n - 10
+					}
+					end = start + 10
+					if end > n {
+						end = n
+					}
+				}
+			}
+			for i := start; i < end; i++ {
+				q := s.histFiltered[i]
+				var style lipgloss.Style
+				if i == s.histIdx {
+					style = lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Padding(0, 0, 0, 2)
+				} else {
+					style = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Padding(0, 0, 0, 2)
+				}
+				sb.WriteString(style.Render(q))
+				if i < end-1 {
+					sb.WriteString("\n")
+				}
+			}
+		}
+		// hint
+		sb.WriteString("\n\n")
+		var hint string
+		if s.histIdx >= 0 && s.histIdx < len(s.histFiltered) {
+			hint = "↑↓ 浏览历史 · Enter 搜索 · d 删除 · c 清空"
+		} else {
+			hint = "输入过滤历史 · ↑↓ 选择"
+		}
+		sb.WriteString(lipgloss.NewStyle().Faint(true).Render(hint))
 	case searchLoading:
 		sb.WriteString(s.spinner.View() + " 搜索中…")
 	case searchDone:

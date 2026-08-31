@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"music-tui/searchhistory"
+
 	tea "charm.land/bubbletea/v2"
 
 	"music-tui/cache"
@@ -97,6 +99,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("加载 YT Music 配置失败: %w", err)
 	}
+	searchHist, err := loadSearchHistory(filepath.Join(cfgRoot, "music-tui", "search_history.json"))
+	if err != nil {
+		return fmt.Errorf("加载搜索历史失败: %w", err)
+	}
 	cacheRoot, err := os.UserCacheDir()
 	if err != nil {
 		return fmt.Errorf("获取用户缓存目录失败: %w", err)
@@ -178,6 +184,7 @@ func run() error {
 		mprisSrv.RefreshMetadata, // 封面下载完成 → 重发带 file:// 缓存路径的 Metadata
 		cookieFile != "" || len(ytdlpHeaders) > 0,
 		lyricFile,
+		searchHist,
 	)
 	// MPRIS 队列控制注入：ui 侧桥实现 mpris 包的 controller 接口（编译期检查）；
 	// 模式变更经 sink 同步回 MPRIS 属性（LoopStatus/Shuffle 投影 + PropertiesChanged）。
@@ -317,6 +324,25 @@ func loadSession(path string) (*session.Store, error) {
 	fmt.Fprintf(os.Stderr, "music-tui: 警告：会话文件损坏，已备份至 %s 并重建\n", backup)
 	logger.Warn("会话文件损坏，已备份至 %s 并重建", backup)
 	store, retryErr := session.NewStore(path)
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	return store, nil
+}
+
+// loadSearchHistory 加载搜索历史文件；文件损坏时备份后重建。
+func loadSearchHistory(path string) (*searchhistory.Store, error) {
+	store, err := searchhistory.NewStore(path)
+	if err == nil {
+		return store, nil
+	}
+	backup := fmt.Sprintf("%s.corrupt-%d", path, time.Now().UnixNano())
+	if berr := os.Rename(path, backup); berr != nil {
+		return nil, err
+	}
+	fmt.Fprintf(os.Stderr, "music-tui: 警告：搜索历史文件损坏，已备份至 %s 并重建\n", backup)
+	logger.Warn("搜索历史文件损坏，已备份至 %s 并重建", backup)
+	store, retryErr := searchhistory.NewStore(path)
 	if retryErr != nil {
 		return nil, retryErr
 	}
