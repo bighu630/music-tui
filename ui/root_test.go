@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"runtime"
 	"context"
 	"errors"
 	"fmt"
@@ -10,10 +9,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"music-tui/searchhistory"
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
@@ -296,9 +298,13 @@ func newTestModelBaseWithCache(t *testing.T, fp *fakePlayer, fa *fakeSearchAdapt
 	if err != nil {
 		t.Fatal(err)
 	}
+	sh, err := searchhistory.NewStore(filepath.Join(t.TempDir(), "search_history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	return NewModel(fp, fa,
 		lyrics.NewClientWithBaseURL(lyricServer.URL, "music-tui test (https://example.com)"),
-		cf, hist, sess, pls, cm, yt, onTrack, nil, false, nil)
+		cf, hist, sess, pls, cm, yt, onTrack, nil, false, nil, sh)
 }
 
 // refreshYTStatus 把 store 的登录状态同步进模型与页面（直接 seed store 后调用）。

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"music-tui/searchhistory"
+
 	tea "charm.land/bubbletea/v2"
 
 	"music-tui/cache"
@@ -69,9 +71,13 @@ func newResumeTestModelWithLyricsHandler(t *testing.T, st *session.State, onTrac
 	if err != nil {
 		t.Fatal(err)
 	}
+	sh, err := searchhistory.NewStore(filepath.Join(t.TempDir(), "search_history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := NewModel(fp, &fakeSearchAdapter{},
 		lyrics.NewClientWithBaseURL(lyricServer.URL, "music-tui test (https://example.com)"),
-		cf, hist, sess, pls, cm, ytm.NewClient(ytStore, &fakeYTFetcher{}), onTrack, nil, false, nil)
+		cf, hist, sess, pls, cm, ytm.NewClient(ytStore, &fakeYTFetcher{}), onTrack, nil, false, nil, sh)
 	return m, fp
 }
 

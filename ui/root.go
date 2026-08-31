@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"music-tui/searchhistory"
+
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -319,14 +321,15 @@ var fallbackWaitTimeout = 90 * time.Second
 // Model 顶层模型：持有共享播放状态、播放队列与五个页面，负责全局按键、
 // 页面切换、服务调用与结果路由。
 type Model struct {
-	player  player.Player
-	lyrics  lyrics.Fetcher
-	cover   *cover.Fetcher
-	history *history.Store
-	queue   *queue.Queue
-	session *session.Store
-	pl      *playlists.Store
-	yt      *ytm.Client // YT Music 同步客户端；nil = 未集成（测试/降级）
+	player        player.Player
+	lyrics        lyrics.Fetcher
+	cover         *cover.Fetcher
+	history       *history.Store
+	searchHistory *searchhistory.Store
+	queue         *queue.Queue
+	session       *session.Store
+	pl            *playlists.Store
+	yt            *ytm.Client // YT Music 同步客户端；nil = 未集成（测试/降级）
 
 	// ytdlpConfigured 是否已配置 yt-dlp cookie/headers（main 组装时注入）：
 	// 未配置时取流风控类失败（YouTube 403/风控）的提示附加 YT Music 登录引导。
@@ -427,27 +430,28 @@ type Model struct {
 // 若 sess 存在已保存会话(队列 + 进度),同步恢复队列与播放状态(暂停态),
 // mpv 的静默加载由 Init 返回的 resumeCmd 完成。
 // lyricFile 为歌词行实时写入器(nil = 不启用,如测试环境)。
-func NewModel(p player.Player, s search.SearchAdapter, l lyrics.Fetcher, c *cover.Fetcher, h *history.Store, sess *session.Store, pl *playlists.Store, cm *cache.Manager, yt *ytm.Client, onTrack func(*model.Track), onCoverReady func(), ytdlpConfigured bool, lyricFile *lyricshm.Writer) Model {
+func NewModel(p player.Player, s search.SearchAdapter, l lyrics.Fetcher, c *cover.Fetcher, h *history.Store, sess *session.Store, pl *playlists.Store, cm *cache.Manager, yt *ytm.Client, onTrack func(*model.Track), onCoverReady func(), ytdlpConfigured bool, lyricFile *lyricshm.Writer, sh *searchhistory.Store) Model {
 
 	m := Model{
-		player:          p,
-		lyrics:          l,
-		cover:           c,
-		history:         h,
-		queue:           queue.New(),
-		session:         sess,
-		pl:              pl,
-		cache:           cm,
-		yt:              yt,
-		onTrack:         onTrack,
-		onCoverReady:    onCoverReady,
+		player:        p,
+		lyrics:        l,
+		cover:         c,
+		history:       h,
+		searchHistory: sh,
+		queue:         queue.New(),
+		session:       sess,
+		pl:            pl,
+		cache:         cm,
+		yt:            yt,
+		onTrack:       onTrack,
+		onCoverReady:  onCoverReady,
 		ytdlpConfigured: ytdlpConfigured,
 		current:         pageHome,
 		hoverTab:        -1,
 		failedTracks:    map[string]bool{},
 		stallHopeless:   map[string]bool{},
 		home:            newHomeModel(p),
-		searchPage:      newSearchModel(s),
+		searchPage:      newSearchModel(s, sh),
 		historyPage:     newHistoryModel(),
 		queuePage:       newQueueModel(),
 		plPage:          newPlaylistModel(),

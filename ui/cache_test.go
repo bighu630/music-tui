@@ -5,14 +5,16 @@ package ui
 // 回退网络重试 / 续播恢复命中本地。
 
 import (
-	"runtime"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"music-tui/searchhistory"
 
 	"music-tui/cache"
 	"music-tui/cover"
@@ -68,9 +70,13 @@ func newCacheTestModelWithYtdlp(t *testing.T, st *session.State, ytdlpPath strin
 	if err != nil {
 		t.Fatal(err)
 	}
+	sh, err := searchhistory.NewStore(filepath.Join(t.TempDir(), "search_history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := NewModel(fp, &fakeSearchAdapter{},
 		lyrics.NewClientWithBaseURL(lyricServer.URL, "music-tui test (https://example.com)"),
-		cf, hist, sess, pls, cm, nil, nil, nil, false, nil)
+		cf, hist, sess, pls, cm, nil, nil, nil, false, nil, sh)
 	return m, fp, cm, cacheDir
 }
 
