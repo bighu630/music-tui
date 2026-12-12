@@ -755,7 +755,10 @@ func TestCacheAsyncTimeoutKillsAndCleans(t *testing.T) {
 	defer func(old time.Duration) { DownloadAttemptTimeout = old }(DownloadAttemptTimeout)
 	defer func(old time.Duration) { DownloadRetryBackoff = old }(DownloadRetryBackoff)
 	defer func(old int) { MaxDownloadAttempts = old }(MaxDownloadAttempts)
-	DownloadAttemptTimeout = 200 * time.Millisecond
+	// 1s（而非 200ms）：darwin CI 上负载高时 sh 启动/写计数可能接近 200ms，
+	// 第二次尝试会在脚本执行 body 前就被超时 kill，导致调用计数为 1（实测
+	// 偶发）；1s 仍远小于脚本的 sleep 5，超时语义不变。
+	DownloadAttemptTimeout = time.Second
 	DownloadRetryBackoff = time.Millisecond
 	MaxDownloadAttempts = 2
 
