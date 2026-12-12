@@ -110,19 +110,19 @@ func TestNeteaseSearchError(t *testing.T) {
 
 func TestQQSearch(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/soso/fcgi-bin/client_search_cp" {
+		if r.URL.Path != "/splcloud/fcgi-bin/smartbox_new.fcg" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		if got := r.URL.Query().Get("w"); got != "病态 薛之谦" {
-			t.Errorf("w = %q", got)
+		if got := r.URL.Query().Get("key"); got != "病态 薛之谦" {
+			t.Errorf("key = %q", got)
 		}
 		if got := r.Header.Get("Referer"); got != "https://y.qq.com/" {
 			t.Errorf("Referer = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":0,"data":{"song":{"list":[
-			{"songmid":"001HKVU52wokMA","songname":"病态","singer":[{"name":"薛之谦"}],"interval":279},
-			{"songmid":"002ABC","songname":"病态 (Live)","singer":[{"name":"薛之谦"}],"interval":300}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"song":{"itemlist":[
+			{"mid":"001HKVU52wokMA","name":"病态","singer":"薛之谦"},
+			{"mid":"002ABC","name":"病态 (Live)","singer":"薛之谦/某人"}
 		]}}}`))
 	}))
 	defer server.Close()
@@ -138,8 +138,8 @@ func TestQQSearch(t *testing.T) {
 	if songs[0].ID != "001HKVU52wokMA" || songs[0].Title != "病态" || songs[0].Artist != "薛之谦" {
 		t.Errorf("songs[0] = %+v", songs[0])
 	}
-	if songs[0].Duration != 279.0 {
-		t.Errorf("Duration = %v, want 279（interval 秒）", songs[0].Duration)
+	if songs[0].Duration != 0 {
+		t.Errorf("Duration = %v, want 0（联想接口无时长）", songs[0].Duration)
 	}
 }
 
@@ -184,7 +184,7 @@ func TestQQSearchURLShape(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotURL = r.URL.String()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":0,"data":{"song":{"list":[]}}}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"song":{"itemlist":[]}}}`))
 	}))
 	defer server.Close()
 
@@ -193,7 +193,7 @@ func TestQQSearchURLShape(t *testing.T) {
 	if !strings.Contains(gotURL, "format=json") {
 		t.Errorf("搜索 URL 缺 format=json: %q", gotURL)
 	}
-	if dec, err := url.QueryUnescape(gotURL); err != nil || !strings.Contains(dec, "w=病态 薛之谦") {
+	if dec, err := url.QueryUnescape(gotURL); err != nil || !strings.Contains(dec, "key=病态 薛之谦") {
 		t.Errorf("搜索 URL 关键词 = %q", gotURL)
 	}
 }

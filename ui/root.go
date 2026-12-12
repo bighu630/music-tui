@@ -152,6 +152,29 @@ type trackInsertNextMsg struct {
 	track model.Track
 }
 
+// playTracksMsg 请求用整个列表替换队列并从第一首开始播放
+// （搜索页播放列表/歌手分组的 p 键）。
+type playTracksMsg struct {
+	tracks []model.Track
+	title  string
+}
+
+// tracksAppendMsg 批量追加到队尾（选择器批量加入队列）。
+type tracksAppendMsg struct {
+	tracks []model.Track
+}
+
+// tracksInsertNextMsg 批量插入到当前曲之后（保持原列表顺序）。
+type tracksInsertNextMsg struct {
+	tracks []model.Track
+}
+
+// openAddPickerMsg 用整批歌曲打开“添加到”选择器（播放列表/歌手分组的 a 键）。
+type openAddPickerMsg struct {
+	tracks []model.Track
+	title  string
+}
+
 // lyricsResultMsg 歌词异步加载结果；title/artist 为 AI 识别出的清洗后
 // 歌名/歌手（空 = 无 AI 信息，展示回落原始标题）。
 type lyricsResultMsg struct {
@@ -581,6 +604,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 队列形态变化：下一首候选已变，重新计算预加载目标
 		m.refreshPreload()
 		return m.syncQueueViews(), nil
+
+	case tracksAppendMsg:
+		for _, tr := range msg.tracks {
+			m.queue.Add(tr)
+		}
+		m.refreshPreload()
+		return m.syncQueueViews(), nil
+
+	case tracksInsertNextMsg:
+		// 逆序逐首插入到当前曲之后，保证最终顺序与列表顺序一致。
+		for i := len(msg.tracks) - 1; i >= 0; i-- {
+			m.queue.InsertNext(msg.tracks[i])
+		}
+		m.refreshPreload()
+		return m.syncQueueViews(), nil
+
+	case playTracksMsg:
+		return m.startPlayList(msg.tracks, msg.title)
+
+	case openAddPickerMsg:
+		if len(msg.tracks) == 0 {
+			m, cmd := m.showToast("该列表没有可添加的歌曲", toastError)
+			return m, cmd
+		}
+		m.hoverTab = -1
+		m.plPicker = newPlPickerTracks(m.pl, msg.tracks, msg.title)
+		return m, nil
 
 	case queuePlayMsg:
 		// 队列页 Enter：跳转语义——保留队列其余曲目，仅把当前指针
@@ -1127,13 +1177,47 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.searchPage = m.searchPage.withResults(msg)
 		return m, nil
 
+	case playlistTracksMsg:
+		m.searchPage = m.searchPage.withPlaylistTracks(msg)
+		if msg.err != nil {
+			if msg.play || msg.add {
+				m, cmd := m.showToast("播放列表加载失败: "+msg.err.Error(), toastError)
+				return m, cmd
+			}
+			return m, nil
+		}
+		if msg.play {
+			return m.startPlayList(msg.tracks, msg.title)
+		}
+		if msg.add {
+			m.plPicker = newPlPickerTracks(m.pl, msg.tracks, msg.title)
+		}
+		return m, nil
+
+	case artistTracksMsg:
+		m.searchPage = m.searchPage.withArtistTracks(msg)
+		if msg.err != nil {
+			if msg.play || msg.add {
+				m, cmd := m.showToast("歌手歌曲加载失败: "+msg.err.Error(), toastError)
+				return m, cmd
+			}
+			return m, nil
+		}
+		if msg.play {
+			return m.startPlayList(msg.tracks, msg.title)
+		}
+		if msg.add {
+			m.plPicker = newPlPickerTracks(m.pl, msg.tracks, msg.title)
+		}
+		return m, nil
+
 	case lyricsResultMsg:
 		// 过期结果（已切歌）丢弃
 		if m.state.Track != nil && msg.trackID == m.state.Track.ID {
 			// 非 NotFound 错误（lrclib 超时/服务端错误）打日志便于诊断：
 			// AI 识别失败已在 lyrics 包打印，此处覆盖 lrclib 链。
 			if msg.err != nil && !errors.Is(msg.err, lyrics.ErrNotFound) {
-				logger.Warn("歌词拉取失败（lrclib 链）: %v", msg.err)
+				logger.Warn("歌词拉取失败（多源歌词链）: %v", msg.err)
 			}
 			m.home = m.home.setLyrics(msg.err, msg.lyrics)
 			if msg.err == nil && msg.title != "" {
@@ -1262,8 +1346,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.String() {
 		case "tab":
+			// 搜索页已出结果且输入框失焦：Tab 在结果分类（歌曲/播放列表/歌手）
+			// 间切换；否则保持原有全局切页语义。
+			if m.current == pageSearch && m.searchPage.canCycleCategory() {
+				m.searchPage = m.searchPage.cycleCategory(1)
+				return m, nil
+			}
 			return m.switchPage(msg.String()), nil
 		case "shift+tab":
+			if m.current == pageSearch && m.searchPage.canCycleCategory() {
+				m.searchPage = m.searchPage.cycleCategory(-1)
+				return m, nil
+			}
 			return m.switchPage(msg.String()), nil
 		case "ctrl+right":
 			// 全局下一首（原 Ctrl+→ 为切页；切页保留 Tab/Shift+Tab/数字 1-5，
@@ -1305,6 +1399,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			//（当前播放队列/各播放列表/新建列表）。p 已改为页面层播放键，全局不拦截。
 			if m.typingText() {
 				return m.delegate(msg)
+			}
+			// 搜索页播放列表/歌手分组：整列表添加到本地播放列表（必要时先加载）。
+			if m.current == pageSearch {
+				var cmd tea.Cmd
+				var ok bool
+				m.searchPage, cmd, ok = m.searchPage.addSelectedGroup()
+				if ok {
+					m.hoverTab = -1
+					return m, cmd
+				}
 			}
 			track, ok := m.selectedTrack()
 			if !ok {
@@ -1992,6 +2096,25 @@ func (m Model) startPlay(track model.Track) (Model, tea.Cmd) {
 	return m2, cmd
 }
 
+// startPlayList 用整个列表替换队列并从第一首开始播放（搜索页列表 p 键）。
+func (m Model) startPlayList(tracks []model.Track, title string) (Model, tea.Cmd) {
+	if len(tracks) == 0 {
+		return m, nil
+	}
+	m.queue.ReplaceAll(tracks, 0)
+	m.retryCount = 0
+	m.queueSkip = false
+	m.stallHopeless = map[string]bool{}
+	m.current = pageHome
+	m2, cmd := m.playQueueTrack()
+	m2.refreshPreload()
+	if title != "" {
+		m2, tcmd := m2.showToast(fmt.Sprintf("已载入「%s」（%d 首）", title, len(tracks)), toastInfo)
+		return m2, tea.Batch(cmd, tcmd)
+	}
+	return m2, cmd
+}
+
 // playQueueTrack 播放队列当前曲目（不修改队列结构）。
 func (m Model) playQueueTrack() (Model, tea.Cmd) {
 	tr, ok := m.queue.Current()
@@ -2385,6 +2508,14 @@ func emitTrackAppend(track model.Track) tea.Cmd {
 
 func emitTrackInsertNext(track model.Track) tea.Cmd {
 	return func() tea.Msg { return trackInsertNextMsg{track: track} }
+}
+
+func emitPlayTracks(tracks []model.Track, title string) tea.Cmd {
+	return func() tea.Msg { return playTracksMsg{tracks: tracks, title: title} }
+}
+
+func emitOpenAddPicker(tracks []model.Track, title string) tea.Cmd {
+	return func() tea.Msg { return openAddPickerMsg{tracks: tracks, title: title} }
 }
 
 func emitQueuePlay(index int) tea.Cmd {

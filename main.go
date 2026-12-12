@@ -142,9 +142,18 @@ func run() error {
 	searchAdapter.SetGlobalYTDlp(cookieFile, ytdlpHeaders)
 	searchAdapter.SetGlobalProxy(cfg.Ytdlp.Proxy)
 	lc := lyrics.NewClient(userAgent)
-	var lyClient lyrics.Fetcher = lc
+	// 多源歌词（无 AI 时的默认实现）：lrclib 与网易云/QQ/酷狗/咪咕并发
+	// 竞争（匿名开放接口，用户要求可并发），同步源全 miss 时用 lyrics.ovh
+	// 纯文本兜底。
+	syncedSources := lyrics.NewSyncedSources()
+	plainSources := lyrics.NewPlainSources()
+	multi := lyrics.NewMultiClient(lc)
+	multi.EnableCNSources(syncedSources...)
+	multi.EnablePlainSources(plainSources...)
+	var lyClient lyrics.Fetcher = multi
 	if cfg.OpenAI.APIKey != "" {
-		// OpenAI 增强歌词：AI 清洗标题后重查 lrclib（含 AI 结果/歌词双缓存）。
+		// OpenAI 增强歌词：AI 清洗标题后并发重查 lrclib 与各开放源（含
+		// AI 结果/歌词双缓存）。
 		// 缓存初始化失败仅警告并降级为确定性匹配——增强功能不影响主功能。
 		ai := lyrics.NewOpenAIClientWithBaseURL(cfg.OpenAI.APIKey, cfg.OpenAI.Model, cfg.OpenAI.BaseURL)
 		enhanced, err := lyrics.NewEnhancedClient(lc, ai, filepath.Join(cfg.Cache.Dir, "lyrics"))
@@ -152,9 +161,8 @@ func run() error {
 			fmt.Fprintf(os.Stderr, "music-tui: 警告：AI 歌词缓存初始化失败，已降级确定性匹配: %v\n", err)
 			logger.Warn("AI 歌词缓存初始化失败，已降级确定性匹配: %v", err)
 		} else {
-			// 中文歌词源链（用户确认顺序：网易云 → QQ → lrclib）：
-			// 匿名接口无需登录，优先于 lrclib 严格重查查询。
-			enhanced.EnableCNSources(lyrics.NewNeteaseClient(), lyrics.NewQQMusicClient())
+			enhanced.EnableCNSources(syncedSources...)
+			enhanced.EnablePlainSources(plainSources...)
 			lyClient = enhanced
 		}
 	}

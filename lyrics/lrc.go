@@ -17,11 +17,13 @@ type LyricLine struct {
 
 // Lyrics 歌词集合：Lines 按时间升序；Source 为来源标记（LyricsSourceAI
 // = AI 增强路径，空 = 确定性匹配），仅作展示提示，不影响内容。
-// 注意：本项目只接受带时间轴的同步歌词（用户要求：无时间轴的纯文本
-// 歌词没有使用价值），不存在 Plain 形态。
+// Plain=true 表示纯文本歌词（无时间轴，如 lyrics.ovh 源）：此时 Lines
+// 仅承载文本、Time 无意义，UI 按静态列表展示且不参与高亮/偏移。同步源
+// 命中优先于纯文本源（见 MultiClient）；纯文本只在所有同步源均未命中时兜底。
 type Lyrics struct {
 	Lines  []LyricLine
 	Source string
+	Plain  bool
 }
 
 // timeToMs 将秒转为毫秒整数（四舍五入），用于消除二进制浮点亚毫秒误差。

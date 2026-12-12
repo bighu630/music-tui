@@ -196,3 +196,24 @@ position 1.47s→3.50s 递增；play-pause Paused⇄Playing 生效；position 10
 - [x] 测试：节流窗口单测 6 项 + spinner 状态机 7 项 + 中间区缓存 6 项 + 既有套件全绿（ui 114s、-race 关键组通过）
 - [x] CPU 实测（同曲同协议 pidstat）：优化前播放中 10.40% → 优化后 3.33%；暂停 0.90-1.10%
 - [x] 待办：用户实测确认（歌词/进度同步、鼠标点击、悬停高亮取舍）
+
+---
+
+## 多源歌词并发（2026-12-12，用户需求：加入酷狗/咪咕/lyrics.ovh 并与 lrclib 并发）
+
+- [x] 用户确认源：酷狗（匿名 LRC，实测 krcs 检索 + lyrics.kugou.com 下载）、咪咕（search_all → resourceinfo length/lrcUrl → LRC 直链）、lyrics.ovh（纯文本兜底）
+- [x] 实现：lyrics/kugou.go（BOM 容错、id|accesskey 编码）、lyrics/migu.go（详情补查时长、lrcUrl 直链、非法 URL 拒绝）、lyrics/lyricsovh.go（纯文本行清洗）
+- [x] 实现：lyrics/multi.go —— MultiClient 并发竞争（lrclib + 各同步源，首个命中即取消其余）+ 纯文本兜底；fetchRace/fetchSyncedFrom 保留「时长过滤 → 差距升序 → 依次取词」语义
+- [x] 实现：EnhancedClient 改为 inner MultiClient：严格查询 → 确定性兜底 → 纯文本（AI 标题优先）；同步源与 lrclib 并发；时长阈值统一 ±3s（确定性路径原 30s 放开会误配）
+- [x] 实现：main 无 key 路径也启用 MultiClient（此前只有 AI 路径才用中文源）；UI 新增 lyricsPlain 态（静态展示、无高亮/偏移、可滚轮）
+- [x] 测试：酷狗/咪咕/lyrics.ovh 客户端 8 项 + MultiClient 并发/兜底/错误透传 6 项 + UI 纯文本态 1 项；lyrics 包 -race 全绿、go vet 通过
+- [ ] 待真机验收：原本 lrclib 无歌词的曲目经酷狗/咪咕命中；纯文本兜底正常展示；无 key 时也能命中中文源
+
+## 误配修复（2026-12-12 用户反馈：中文歌《对手》匹配到西语歌《Rival》）
+
+- [x] 根因：咪咕 search_all 对「对手 OPPONENT / Anson Tan」返回完全不相关的 Romeo Santos《Rival》（257s，目标 253.2s），旧确定性路径 30s 阈值 + 只比时长的选优把它当最佳候选
+- [x] 修复 1：fetchSyncedFrom 增加相关性过滤——候选歌名与查询歌名归一化后必须相等或互为子串（单字只接受相等）
+- [x] 修复 2：时长阈值全链路统一 ±3s（maxDurationDelta），删除宽阈值；歌手不匹配不再放宽
+- [x] 修复 3：时长未知候选（QQ 联想接口）仅歌名+歌手双匹配才接受；AI 兜底时开放源改用 AI 清洗后的歌名/歌手
+- [x] 修复 4：QQ 旧搜索接口返回 500 / musicu 需登录，改用仍匿名可用的 smartbox 联想搜索（无时长）
+- [x] 测试：相关性/时长/未知时长用例新增，增强链路用例适配 ±3s；lyrics 包 -race 全绿

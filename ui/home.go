@@ -146,13 +146,14 @@ func hitBtn(x, start int) bool {
 	return x >= start && x < start+btnHitWidth
 }
 
-// lyricsState 歌词展示状态（三种态）。
+// lyricsState 歌词展示状态（四种态）。
 type lyricsState int
 
 const (
 	lyricsLoading lyricsState = iota // 歌词加载中
 	lyricsSynced                     // 同步歌词（高亮滚动）
 	lyricsNone                       // 无歌词
+	lyricsPlain                      // 纯文本歌词（无时间轴，静态展示、不参与高亮/偏移）
 )
 
 // homeModel 首页：封面 + 歌词 + 底部进度条行与按钮行。
@@ -282,7 +283,7 @@ func (m homeModel) Update(msg tea.Msg) (homeModel, tea.Cmd) {
 		pageY := mPos.Y - 3
 		switch msg.(type) {
 		case tea.MouseWheelMsg:
-			if m.lyricsState == lyricsSynced {
+			if m.lyricsState == lyricsSynced || m.lyricsState == lyricsPlain {
 				if pageY >= 0 && pageY < m.height-2 && mPos.X >= m.lyricsStartCol() {
 					if mPos.Button == tea.MouseWheelUp {
 						m.lyricView.SetYOffset(m.lyricView.YOffset() - 3)
@@ -498,11 +499,17 @@ func (m homeModel) setLyrics(err error, ly *lyrics.Lyrics) homeModel {
 	}
 	if len(ly.Lines) > 0 {
 		m.lyrics = ly
-		m.lyricsState = lyricsSynced
 		m.currentLine = -1
 		// 歌词到达后按动态公式设置视口高度（padding 模型，不随行数收缩）。
 		m.lyricView.SetHeight(m.lyricsHeight())
-		m.rebuildLyrics()
+		if ly.Plain {
+			// 纯文本歌词（无时间轴）：静态列表展示，不参与高亮/自动滚动/偏移。
+			m.lyricsState = lyricsPlain
+			m.rebuildPlainLyrics()
+		} else {
+			m.lyricsState = lyricsSynced
+			m.rebuildLyrics()
+		}
 	} else {
 		m.lyricsState = lyricsNone
 	}
@@ -618,6 +625,24 @@ func (m *homeModel) rebuildLyrics() {
 	}
 	sb.WriteString(strings.Repeat("\n", pad))
 	m.lyricView.SetContent(strings.TrimSuffix(sb.String(), "\n"))
+}
+
+// rebuildPlainLyrics 渲染纯文本歌词（无时间轴）：按原顺序整段展示，
+// 不加对称 padding、不高亮任何行（静态列表，可滚轮浏览）。视口顶部对齐，
+// 内容超出视口高度时由 viewport 裁剪。
+func (m *homeModel) rebuildPlainLyrics() {
+	if m.lyrics == nil {
+		return
+	}
+	var sb strings.Builder
+	for i, line := range m.lyrics.Lines {
+		if i > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString(line.Text)
+	}
+	m.lyricView.SetContent(sb.String())
+	m.lyricView.SetYOffset(0)
 }
 
 // scrollLyricsTo 让当前行保持在歌词区视口中央（padding 模型：YOffset = 当前行）。
@@ -775,6 +800,9 @@ func (m homeModel) lyricsColumnView() string {
 		// 	return m.centerLyrics(tag + "\n" + content)
 		// }
 		return m.centerLyrics(content)
+	case lyricsPlain:
+		// 纯文本歌词：无高亮/无自动滚动，视口内容同样水平居中。
+		return m.centerLyrics(m.lyricView.View())
 	}
 	return ""
 }

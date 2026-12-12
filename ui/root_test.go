@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"runtime"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -191,10 +191,16 @@ func (f *fakePlayer) lastLoop() (bool, bool) {
 }
 
 type fakeSearchAdapter struct {
-	mu     sync.Mutex
-	calls  int
-	tracks []model.Track
-	err    error
+	mu        sync.Mutex
+	calls     int
+	tracks    []model.Track
+	playlists []search.PlaylistResult
+	artists   []search.ArtistResult
+	err       error
+	// playlistTracks/artistTracks 是展开时的返回数据（按 URL/ID 匹配可选）。
+	playlistTracks []model.Track
+	artistTracks   []model.Track
+	expandErr      error
 }
 
 func (f *fakeSearchAdapter) Search(ctx context.Context, query string) ([]model.Track, error) {
@@ -207,9 +213,29 @@ func (f *fakeSearchAdapter) Search(ctx context.Context, query string) ([]model.T
 	return f.tracks, nil
 }
 
+// SearchAll 返回歌曲与可选的播放列表/歌手分类。
+func (f *fakeSearchAdapter) SearchAll(ctx context.Context, query string) (search.Results, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return search.Results{}, f.err
+	}
+	return search.Results{Tracks: f.tracks, Playlists: f.playlists, Artists: f.artists}, nil
+}
+
 // FetchPlaylist 是最小实现（接口扩展兼容）：返回空歌单，不参与 UI 测试逻辑。
 func (f *fakeSearchAdapter) FetchPlaylist(ctx context.Context, playlistURL string, cookies search.CookieArgs) (model.Playlist, error) {
-	return model.Playlist{}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return model.Playlist{Tracks: f.playlistTracks}, f.expandErr
+}
+
+// FetchArtistTracks 返回歌手展开歌曲。
+func (f *fakeSearchAdapter) FetchArtistTracks(ctx context.Context, artistURL string, limit int) ([]model.Track, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.artistTracks, f.expandErr
 }
 
 // ---- 测试工具 ----
@@ -888,7 +914,7 @@ func TestStaleAsyncResultsIgnored(t *testing.T) {
 }
 
 // TestCoverReadyCallback coverResultMsg 匹配当前曲目且成功时触发 onCoverReady
-//（MPRIS 重发 Metadata 回调）；失败或过期 trackID 不触发；nil 安全。
+// （MPRIS 重发 Metadata 回调）；失败或过期 trackID 不触发；nil 安全。
 func TestCoverReadyCallback(t *testing.T) {
 	fp := newFakePlayer()
 	calls := 0
@@ -1805,12 +1831,14 @@ func TestRestartAfterLoadFailExhaustedKeepsQueue(t *testing.T) {
 // player.Play() 并把状态置为播放中（Track 置位 + Playing=true）——这是"可出声"
 // 的 UI 前提；实际消除 pause 残留由 player 层 Play() 重置 pause 保证（另一 worker）。
 // 两个场景覆盖失败后的两类状态：
-//   场景 1：真实失败链路——全部取流失败回绕撞失败集合 → 停止（ended=true、
-//           Playing=false，state.Track 保留——beginPlay 全量覆盖状态）；
-//   场景 2：空态——state 直接重置为 PlaybackState{}（Track==nil、Playing=false），
-//           等价于恢复播放失败（TestResumeLoadFailNoAutoRetry 的落点）与 Play
-//           命令被拒（beginPlay 失败分支 reset）后的空态；全新空态模型上该断言
-//           即任务规格中的 playCount()==1（本测试场景 1 已产生播放，用增量断言）。
+//
+//	场景 1：真实失败链路——全部取流失败回绕撞失败集合 → 停止（ended=true、
+//	        Playing=false，state.Track 保留——beginPlay 全量覆盖状态）；
+//	场景 2：空态——state 直接重置为 PlaybackState{}（Track==nil、Playing=false），
+//	        等价于恢复播放失败（TestResumeLoadFailNoAutoRetry 的落点）与 Play
+//	        命令被拒（beginPlay 失败分支 reset）后的空态；全新空态模型上该断言
+//	        即任务规格中的 playCount()==1（本测试场景 1 已产生播放，用增量断言）。
+//
 // 两类状态下队列 Enter 的跳转播放语义必须一致：JumpTo → playQueueTrack → beginPlay。
 func TestPlayAfterFailQueueEnterAudible(t *testing.T) {
 	old := retryBackoff
@@ -2489,9 +2517,9 @@ func ytDlpCallCount(logPath string) int {
 // 预加载集成后下载来源有两个：当前曲预热（TrackStarted）+ 下一首预载
 // （refreshPreload，单曲回绕跳过），二者均与 beginPlay 解耦。
 func TestTrackStartedTriggersCacheWarmup(t *testing.T) {
-    if runtime.GOOS == "windows" {
-        t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
-    }
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
+	}
 	fp := newFakePlayer()
 	fa := &fakeSearchAdapter{}
 	logPath := filepath.Join(t.TempDir(), "ytdlp.log")
@@ -2991,9 +3019,9 @@ func TestCacheFallbackImmediateWhenCacheReady(t *testing.T) {
 // 未缓存时取流失败：进入兜底等待（不立即 URL 重试），下载完成后（轮询 Lookup
 // 命中）发 cacheFallbackDoneMsg → 改用本地缓存文件播放。
 func TestCacheFallbackWaitsDownloadThenPlaysLocal(t *testing.T) {
-    if runtime.GOOS == "windows" {
-        t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
-    }
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
+	}
 	m, fp, _, _ := newCacheTestModelWithYtdlp(t, nil, fakeYtDlpOK(t))
 	tr := testTrack("t1")
 
@@ -3043,9 +3071,9 @@ func TestCacheFallbackWaitsDownloadThenPlaysLocal(t *testing.T) {
 // 播放（playStarted=false）→ 切本地；若 TrackStartedEvent 已到（mpv 已开始
 // 播放）→ 丢弃，保持 URL 播放（对照组子测试）。
 func TestCacheFallbackDoneChecksPlayStarted(t *testing.T) {
-    if runtime.GOOS == "windows" {
-        t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
-    }
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
+	}
 	t.Run("未开始播放则切本地", func(t *testing.T) {
 		m, fp, _, _ := newCacheTestModelWithYtdlp(t, nil, fakeYtDlpOK(t))
 		tr := testTrack("t1")
@@ -3762,9 +3790,9 @@ func TestPlaylistLocalAddMsgFailure(t *testing.T) {
 // 防护必须先于 local.Scan 触发：否则 "/" 会先递归扫描整个文件系统
 // （本测试快速安全正依赖此顺序）。
 func TestPlaylistLocalAddMsgRootPath(t *testing.T) {
-    if runtime.GOOS == "windows" {
-        t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
-    }
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 POSIX sh 假 yt-dlp 脚本或系统根目录可读性差异（Access denied），Windows skip")
+	}
 	for _, p := range []string{string(os.PathSeparator), "."} {
 		m := newTestModel(t, newFakePlayer(), &fakeSearchAdapter{}, nil)
 		m, _ = update(m, tea.KeyPressMsg{Text: "3", Code: '3'})

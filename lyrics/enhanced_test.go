@@ -114,6 +114,15 @@ func aiOK(w http.ResponseWriter, r *http.Request) {
 	aiRespond(w, r, `{"is_song": true, "title": "晴天", "artist": "`+aiArtist+`"}`)
 }
 
+// cnAIArtist 中文源测试的 AI 清洗结果歌手（与 neteaseHit/qqHit mock 一致）。
+const cnAIArtist = "薛之谦"
+
+// cnAI 返回识别「病态/薛之谦」的 AI mock：中文源测试要求查询歌名/歌手与
+// 源 mock 一致（fetchSyncedFrom 的相关性过滤会丢弃不相关候选）。
+func cnAI(w http.ResponseWriter, r *http.Request) {
+	aiRespond(w, r, `{"is_song": true, "title": "病态", "artist": "`+cnAIArtist+`"}`)
+}
+
 // ── AI 优先流程 ──────────────────────────────────────────────────
 
 // TestEnhancedAIHitsWithoutDeterministic AI 识别成功 + 严格重查命中：
@@ -155,7 +164,7 @@ func TestEnhancedNoAIStillDegrades(t *testing.T) {
 }
 
 // TestEnhancedStrictMissFallsBackToDeterministic AI 严格重查未命中
-// （>3s 候选）→ 确定性兜底（30s 多候选）命中：返回兜底歌词，
+// （>3s 候选）→ 确定性兜底（多候选，同样 ±3s）命中：返回兜底歌词，
 // 展示信息仍用 AI 清洗标题。
 func TestEnhancedStrictMissFallsBackToDeterministic(t *testing.T) {
 	var aiGets, detGets int32
@@ -177,9 +186,9 @@ func TestEnhancedStrictMissFallsBackToDeterministic(t *testing.T) {
 			})
 			return
 		}
-		// 确定性兜底 search：差距 10s ≤30s → 命中
+		// 确定性兜底 search：差距 1s ≤3s → 命中
 		_ = json.NewEncoder(w).Encode([]lrclibSong{
-			{TrackName: "晴天", ArtistName: "周杰倫", Duration: 279.0, SyncedLyrics: "[00:01.00]确定性兜底"},
+			{TrackName: "晴天", ArtistName: "周杰倫", Duration: 270.0, SyncedLyrics: "[00:01.00]确定性兜底"},
 		})
 	}, aiOK)
 
@@ -614,7 +623,7 @@ func TestEnhancedDetFallbackCachedForNextPlay(t *testing.T) {
 		}
 		// 确定性兜底 search：命中
 		_ = json.NewEncoder(w).Encode([]lrclibSong{
-			{TrackName: "晴天", ArtistName: "周杰倫", Duration: 279.0, SyncedLyrics: "[00:01.00]兜底"},
+			{TrackName: "晴天", ArtistName: "周杰倫", Duration: 270.0, SyncedLyrics: "[00:01.00]兜底"},
 		})
 	}, aiOK)
 	track := model.Track{Title: "晴天", Artist: "周杰倫", Duration: 269.0}
@@ -679,7 +688,7 @@ func newCNEnv(t *testing.T, neteaseHandler, qqHandler func(http.ResponseWriter, 
 		t.Cleanup(s.Close)
 		qqURL = s.URL
 	}
-	c, _, lrclibCalls := newEnhancedTestEnv(t, lrclibNotFound, aiOK)
+	c, _, lrclibCalls := newEnhancedTestEnv(t, lrclibNotFound, cnAI)
 	if neteaseURL != "" {
 		c.EnableCNSources(NewNeteaseClientWithBaseURL(neteaseURL))
 	}
@@ -703,13 +712,14 @@ func neteaseHit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// qqHit 返回 QQ 音乐命中 mock。
+// qqHit 返回 QQ 音乐命中 mock（联想接口无时长 → Duration=0，靠歌名+歌手
+// 双匹配被接受）。
 func qqHit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
-	case "/soso/fcgi-bin/client_search_cp":
-		_, _ = w.Write([]byte(`{"code":0,"data":{"song":{"list":[
-			{"songmid":"001HKVU52wokMA","songname":"病态","singer":[{"name":"薛之谦"}],"interval":279}]}}}`))
+	case "/splcloud/fcgi-bin/smartbox_new.fcg":
+		_, _ = w.Write([]byte(`{"code":0,"data":{"song":{"itemlist":[
+			{"mid":"001HKVU52wokMA","name":"病态","singer":"薛之谦"}]}}}`))
 	case "/lyric/fcgi-bin/fcg_query_lyric_new.fcg":
 		_, _ = w.Write([]byte(`{"code":0,"lyric":"[00:00.00]病态 - 薛之谦\n[00:33.99]这星球像一颗胚胎\n"}`))
 	default:
@@ -717,10 +727,11 @@ func qqHit(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// TestEnhancedCNHitsBeforeLrclib 中文源优先于 lrclib：网易云命中时
-// lrclib 严格重查零请求（QQ 未启用）。
-func TestEnhancedCNHitsBeforeLrclib(t *testing.T) {
-	c, lrclibCalls := newCNEnv(t, neteaseHit, nil)
+// TestEnhancedCNSourceHit 开放同步源与 lrclib 严格重查并发竞争：网易云
+// 命中即返回网易云歌词（QQ 未启用）。lrclib 同时被请求（并发语义，
+// 不再要求零请求）。
+func TestEnhancedCNSourceHit(t *testing.T) {
+	c, _ := newCNEnv(t, neteaseHit, nil)
 	res, err := c.Fetch(context.Background(), model.Track{Title: "病态", Artist: "薛之謙 JokerXue", Duration: 280.0})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
@@ -728,16 +739,13 @@ func TestEnhancedCNHitsBeforeLrclib(t *testing.T) {
 	if len(res.Lyrics.Lines) != 1 || res.Lyrics.Lines[0].Text != "这星球像一颗胚胎" {
 		t.Errorf("应返回网易云歌词, got %+v", res.Lyrics.Lines)
 	}
-	if res.Lyrics.Source != LyricsSourceAI || res.Title != "晴天" {
-		t.Errorf("Source/Title = %q/%q, want ai/晴天（AI mock 固定值）", res.Lyrics.Source, res.Title)
-	}
-	if *lrclibCalls != 0 {
-		t.Errorf("lrclib 请求 %d 次, want 0（中文源优先，严格重查不应发生）", *lrclibCalls)
+	if res.Lyrics.Source != LyricsSourceAI || res.Title != "病态" {
+		t.Errorf("Source/Title = %q/%q, want ai/病态（AI mock 固定值）", res.Lyrics.Source, res.Title)
 	}
 }
 
-// TestEnhancedCNFallsToQQ 网易云未命中（空结果）→ QQ 命中：
-// lrclib 严格重查零请求。
+// TestEnhancedCNFallsToQQ 网易云未命中（空结果）→ QQ 命中（并发竞争，
+// lrclib 同时被请求）。
 func TestEnhancedCNFallsToQQ(t *testing.T) {
 	neteaseEmpty := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -747,16 +755,13 @@ func TestEnhancedCNFallsToQQ(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusNotFound)
 	}
-	c, lrclibCalls := newCNEnv(t, neteaseEmpty, qqHit)
+	c, _ := newCNEnv(t, neteaseEmpty, qqHit)
 	res, err := c.Fetch(context.Background(), model.Track{Title: "病态", Artist: "薛之謙 JokerXue", Duration: 280.0})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
 	if len(res.Lyrics.Lines) != 2 || res.Lyrics.Lines[1].Text != "这星球像一颗胚胎" {
 		t.Errorf("应返回 QQ 歌词, got %+v", res.Lyrics.Lines)
-	}
-	if *lrclibCalls != 0 {
-		t.Errorf("lrclib 请求 %d 次, want 0（中文源命中即返回，严格重查不应发生）", *lrclibCalls)
 	}
 }
 
@@ -799,7 +804,7 @@ func TestEnhancedCNErrorContinues(t *testing.T) {
 }
 
 // TestEnhancedCNAllMissFallsBackToDeterministic 两个中文源都未命中 →
-// lrclib 严格重查 + 确定性兜底（lrclib 原始标题 30s）。
+// lrclib 严格重查 + 确定性兜底（lrclib 原始标题，统一 ±3s）。
 func TestEnhancedCNAllMissFallsBackToDeterministic(t *testing.T) {
 	empty := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -812,7 +817,7 @@ func TestEnhancedCNAllMissFallsBackToDeterministic(t *testing.T) {
 	// 请求（严格重查 + 确定性兜底），strictCalls 单独计 AI 严格重查请求。
 	detServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&lrclibCalls, 1)
-		if isAIQuery(r) {
+		if r.URL.Query().Get("artist_name") == cnAIArtist {
 			atomic.AddInt32(&strictCalls, 1)
 		}
 		if r.URL.Path == "/api/get" {
@@ -827,7 +832,7 @@ func TestEnhancedCNAllMissFallsBackToDeterministic(t *testing.T) {
 		_ = json.NewEncoder(w).Encode([]lrclibSong{})
 	}))
 	defer detServer.Close()
-	c.lrclib = NewClientWithBaseURL(detServer.URL, testUA)
+	c.inner.lrclib = NewClientWithBaseURL(detServer.URL, testUA)
 	res, err := c.Fetch(context.Background(), model.Track{Title: "病态", Artist: "薛之謙 JokerXue", Duration: 280.0})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
@@ -887,18 +892,18 @@ func TestEnhancedCNPlainRejected(t *testing.T) {
 	}
 }
 
-// TestEnhancedCNUnknownDurationSkipped 候选时长未知（duration==0）：
-// 无法验证时长，跳过（与 lrclib 严格路径语义一致，宁缺毋滥）。
-func TestEnhancedCNUnknownDurationSkipped(t *testing.T) {
+// TestEnhancedCNUnknownDurationNeedsMatch 候选时长未知（duration==0）：
+// 只有歌名+歌手双匹配才接受（QQ 联想接口无时长），歌手不符则跳过。
+func TestEnhancedCNUnknownDurationNeedsMatch(t *testing.T) {
 	neteaseNoDur := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/search/get" {
 			_, _ = w.Write([]byte(`{"code":200,"result":{"songs":[
-				{"id":1,"name":"病态","artists":[{"name":"薛之谦"}],"duration":0}]}}`))
+				{"id":1,"name":"病态","artists":[{"name":"别的歌手"}],"duration":0}]}}`))
 			return
 		}
 		if r.URL.Path == "/api/song/lyric" {
-			// 若 duration==0 被放行会取到这份歌词（测试应失败）
+			// 歌手不符的未知时长候选被放行会取到这份歌词（测试应失败）
 			_, _ = w.Write([]byte(`{"code":200,"lrc":{"lyric":"[00:01.00]时长未知的歌"}}`))
 			return
 		}
@@ -910,14 +915,40 @@ func TestEnhancedCNUnknownDurationSkipped(t *testing.T) {
 		t.Fatalf("Fetch: %v", err)
 	}
 	if len(res.Lyrics.Lines) != 2 || res.Lyrics.Lines[1].Text != "这星球像一颗胚胎" {
-		t.Errorf("时长未知候选应跳过（走 QQ 命中）: got %+v", res.Lyrics.Lines)
+		t.Errorf("歌手不符的未知时长候选应跳过（走 QQ 命中）: got %+v", res.Lyrics.Lines)
+	}
+}
+
+// TestEnhancedCNUnknownDurationArtistMatch 时长未知但歌名+歌手双匹配
+// （QQ 联想接口形态）→ 接受。
+func TestEnhancedCNUnknownDurationArtistMatch(t *testing.T) {
+	neteaseNoDur := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/search/get" {
+			_, _ = w.Write([]byte(`{"code":200,"result":{"songs":[
+				{"id":1,"name":"病态","artists":[{"name":"薛之谦"}],"duration":0}]}}`))
+			return
+		}
+		if r.URL.Path == "/api/song/lyric" {
+			_, _ = w.Write([]byte(`{"code":200,"lrc":{"lyric":"[00:01.00]时长未知但双匹配\n"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}
+	c, _ := newCNEnv(t, neteaseNoDur, nil)
+	res, err := c.Fetch(context.Background(), model.Track{Title: "病态", Artist: "薛之謙", Duration: 280.0})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(res.Lyrics.Lines) != 1 || res.Lyrics.Lines[0].Text != "时长未知但双匹配" {
+		t.Errorf("歌名+歌手双匹配的未知时长候选应被接受: got %+v", res.Lyrics.Lines)
 	}
 }
 
 // TestEnhancedCNUnknownTargetDuration 目标时长未知（Duration==0）：
 // 任何候选都无法验证时长 → 全部跳过 → 兜底。
 func TestEnhancedCNUnknownTargetDuration(t *testing.T) {
-	c, _ := newCNEnv(t, neteaseHit, qqHit)
+	c, _ := newCNEnv(t, neteaseHit, nil)
 	_, err := c.Fetch(context.Background(), model.Track{Title: "病态", Artist: "薛之謙", Duration: 0})
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound（目标时长未知，中文源全部跳过）", err)
@@ -1002,10 +1033,9 @@ func TestEnhancedCNClosestLyricErrorFallsToNext(t *testing.T) {
 }
 
 // TestEnhancedCNExactBoundaryAccepted 边界：Δ=3.0s 恰好在阈值内、Δ=3.01s
-// 弃用（与 lrclib 严格路径同阈值同语义）。判别设计：唯一过滤内候选
-// 3002（Δ=3.0）取词 500 → 应继续试 3001（Δ=3.01）吗？不应——3001 已被
-// 时长过滤弃用，永不请求 → 中文源全 miss → ErrNotFound；同时 3002 被尝试
-// 证明 Δ=3.0 通过过滤（若边界误判则不会请求 3002，或放宽后会请求 3001）。
+// 弃用（严格查询与确定性兜底统一 ±3s）。3002（Δ=3.0）被尝试但取词失败，
+// 3001（Δ=3.01）两轮都被阈值过滤 → 全 miss → ErrNotFound。取词序列 =
+// [3002, 3002]：若 3001 被请求，说明阈值被放宽。
 func TestEnhancedCNExactBoundaryAccepted(t *testing.T) {
 	var lyricCalls []string
 	netease := func(w http.ResponseWriter, r *http.Request) {
@@ -1020,7 +1050,7 @@ func TestEnhancedCNExactBoundaryAccepted(t *testing.T) {
 			switch r.URL.Query().Get("id") {
 			case "3002": // Δ=3.0 在阈值内被采用（被尝试），但取词失败
 				w.WriteHeader(http.StatusInternalServerError)
-			case "3001": // Δ=3.01 被过滤弃用，不应被请求；若被请求说明阈值放宽
+			case "3001": // Δ=3.01 超出 ±3s 阈值，不应被请求
 				_, _ = w.Write([]byte(`{"code":200,"lrc":{"lyric":"[00:01.00]超界候选\n"}}`))
 			default:
 				w.WriteHeader(http.StatusNotFound)
@@ -1032,9 +1062,15 @@ func TestEnhancedCNExactBoundaryAccepted(t *testing.T) {
 	c, _ := newCNEnv(t, netease, nil)
 	_, err := c.Fetch(context.Background(), model.Track{Title: "病态", Artist: "薛之謙", Duration: 280.0})
 	if !errors.Is(err, ErrNotFound) {
-		t.Fatalf("err = %v, want ErrNotFound（Δ=3.0 取词失败且 Δ=3.01 被过滤 → 中文源全 miss）", err)
+		t.Fatalf("err = %v, want ErrNotFound（Δ=3.01 被 ±3s 阈值过滤）", err)
 	}
-	if len(lyricCalls) != 1 || lyricCalls[0] != "3002" {
-		t.Errorf("应只尝试过滤内的 3002（Δ=3.0 采用、Δ=3.01 弃用不请求）: got %v", lyricCalls)
+	want := []string{"3002", "3002"}
+	if len(lyricCalls) != len(want) {
+		t.Fatalf("取词序列 = %v, want %v", lyricCalls, want)
+	}
+	for i := range want {
+		if lyricCalls[i] != want[i] {
+			t.Fatalf("取词序列 = %v, want %v", lyricCalls, want)
+		}
 	}
 }

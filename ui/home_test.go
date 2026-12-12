@@ -1831,3 +1831,38 @@ func TestStripInlineTimeTags(t *testing.T) {
 		}
 	}
 }
+
+// TestHomePlainLyrics 纯文本歌词（无时间轴，lyrics.ovh 兜底）：进入
+// lyricsPlain 态静态展示，无高亮、不随播放进度切换，状态栏歌词行为空。
+func TestHomePlainLyrics(t *testing.T) {
+	fp := newFakePlayer()
+	m := newTestModel(t, fp, &fakeSearchAdapter{}, nil)
+	m, _ = update(m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	m, cmd := m.startPlay(testTrack("t1"))
+	_ = execCmds(cmd)
+
+	plain := &lyrics.Lyrics{Plain: true, Lines: []lyrics.LyricLine{
+		{Text: "第一行纯文本"},
+		{Text: "第二行纯文本"},
+	}}
+	m, _ = update(m, lyricsResultMsg{trackID: "t1", lyrics: plain})
+	if m.home.lyricsState != lyricsPlain {
+		t.Fatalf("state = %v, want lyricsPlain", m.home.lyricsState)
+	}
+	if m.home.currentLine != -1 {
+		t.Fatalf("currentLine = %d, want -1（纯文本无高亮）", m.home.currentLine)
+	}
+	view := m.home.lyricView.View()
+	if !strings.Contains(view, "第一行纯文本") || !strings.Contains(view, "第二行纯文本") {
+		t.Fatalf("歌词视口应含纯文本内容: %q", view)
+	}
+
+	// 进度推进：纯文本不切换高亮，不写状态栏歌词行。
+	m, _ = update(m, playerEventMsg{ev: player.ProgressEvent{Position: 150, Duration: 200}})
+	if m.home.currentLine != -1 {
+		t.Errorf("进度推进后 currentLine = %d, want -1", m.home.currentLine)
+	}
+	if got := m.home.currentLyricText(); got != "" {
+		t.Errorf("纯文本歌词状态栏应为空, got %q", got)
+	}
+}

@@ -869,6 +869,10 @@ type plPickerModel struct {
 	list  list.Model
 	input textinput.Model
 	track model.Track
+	// tracks/title 支持整列表批量添加（搜索页播放列表/歌手分组按 a）：
+	// 单曲添加时 tracks 只有一首，title 为空。
+	tracks []model.Track
+	title  string
 
 	naming bool   // 命名输入模式（选中"＋ 新建列表"后）
 	err    string // 操作错误（红字展示，不关闭选择器、不清除输入）
@@ -879,11 +883,19 @@ type plPickerModel struct {
 }
 
 func newPlPicker(pl *playlists.Store, track model.Track) *plPickerModel {
+	return newPlPickerTracks(pl, []model.Track{track}, "")
+}
+
+// newPlPickerTracks 用一批歌曲构造选择器（整列表添加/新建本地列表）。
+func newPlPickerTracks(pl *playlists.Store, tracks []model.Track, title string) *plPickerModel {
 	delegate := list.NewDefaultDelegate()
 	delegate.Styles.NormalTitle = delegate.Styles.NormalTitle.Foreground(lipgloss.Color("252"))
 	delegate.Styles.DimmedTitle = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Padding(0, 0, 0, 2)
 	l := list.New(nil, delegate, 80, 24)
 	l.Title = "添加到"
+	if len(tracks) > 1 {
+		l.Title = fmt.Sprintf("添加到 · %d 首", len(tracks))
+	}
 	s := l.Styles
 	s.ActivePaginationDot = s.ActivePaginationDot.Foreground(lipgloss.Color("212"))
 	s.InactivePaginationDot = s.InactivePaginationDot.Foreground(lipgloss.Color("240"))
@@ -894,9 +906,49 @@ func newPlPicker(pl *playlists.Store, track model.Track) *plPickerModel {
 	ti := textinput.New()
 	ti.Placeholder = "新列表名，Enter 创建并加入"
 	ti.CharLimit = 60
-	p := &plPickerModel{pl: pl, list: l, input: ti, track: track}
+	p := &plPickerModel{pl: pl, list: l, input: ti, tracks: append([]model.Track(nil), tracks...), title: title}
+	if len(tracks) > 0 {
+		p.track = tracks[0]
+	}
 	p.refreshItems()
 	return p
+}
+
+// allTracks 返回本次要添加的歌曲；兼容单曲构造（tracks 为空时回落 track）。
+func (p plPickerModel) allTracks() []model.Track {
+	if len(p.tracks) > 0 {
+		return p.tracks
+	}
+	if p.track == (model.Track{}) {
+		return nil
+	}
+	return []model.Track{p.track}
+}
+
+// addedNotice 返回加入成功提示：单曲保持原文，多首带数量。
+func (p plPickerModel) addedNotice(name string) string {
+	if n := len(p.allTracks()); n > 1 {
+		return fmt.Sprintf("已添加 %d 首到「%s」", n, name)
+	}
+	return "已添加到「" + name + "」"
+}
+
+// emitInsertNext 单曲走既有消息；整列表批量插入保持原顺序。
+func (p plPickerModel) emitInsertNext() tea.Cmd {
+	tracks := p.allTracks()
+	if len(tracks) == 1 {
+		return emitTrackInsertNext(tracks[0])
+	}
+	return func() tea.Msg { return tracksInsertNextMsg{tracks: tracks} }
+}
+
+// emitAppend 单曲走既有消息；整列表批量追加。
+func (p plPickerModel) emitAppend() tea.Cmd {
+	tracks := p.allTracks()
+	if len(tracks) == 1 {
+		return emitTrackAppend(tracks[0])
+	}
+	return func() tea.Msg { return tracksAppendMsg{tracks: tracks} }
 }
 
 // refreshItems 从 store 重建列表项：首项固定"▶ 下一首播放"（默认选中），
@@ -967,12 +1019,12 @@ func (p plPickerModel) Update(msg tea.Msg) (plPickerModel, tea.Cmd) {
 					p.err = err.Error()
 					return p, nil
 				}
-				if err := p.pl.AddTrack(name, p.track); err != nil {
+				if err := p.pl.AddTracks(name, p.allTracks()); err != nil {
 					p.err = err.Error()
 					return p, nil
 				}
 				p.closed = true
-				p.notice = "已添加到「" + name + "」"
+				p.notice = p.addedNotice(name)
 				return p, nil
 			case "esc":
 				p.naming = false
@@ -991,19 +1043,19 @@ func (p plPickerModel) Update(msg tea.Msg) (plPickerModel, tea.Cmd) {
 				// 插入到当前曲之后（下一首播放）：走全局 trackInsertNextMsg，
 				// 不设 notice（插入无成功 toast，与追加一致）。
 				p.closed = true
-				return p, emitTrackInsertNext(p.track)
+				return p, p.emitInsertNext()
 			case pickerQueueItem:
 				// 追加到当前播放队列：走全局 trackAppendMsg（root 已有处理），
 				// 不设 notice（追加无成功 toast，与搜索/历史页直加队列一致）。
 				p.closed = true
-				return p, emitTrackAppend(p.track)
+				return p, p.emitAppend()
 			case pickerListItem:
-				if err := p.pl.AddTrack(it.name, p.track); err != nil {
+				if err := p.pl.AddTracks(it.name, p.allTracks()); err != nil {
 					p.err = err.Error()
 					return p, nil
 				}
 				p.closed = true
-				p.notice = "已添加到「" + it.name + "」"
+				p.notice = p.addedNotice(it.name)
 				return p, nil
 			case pickerNewItem:
 				p.naming = true

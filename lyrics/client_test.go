@@ -102,7 +102,7 @@ func TestFetchUnknownDurationSkipsGet(t *testing.T) {
 				case "/api/search":
 					searchCalls++
 					_ = json.NewEncoder(w).Encode([]lrclibSong{
-						{TrackName: "晴天", ArtistName: "周杰倫", Duration: 10, SyncedLyrics: "[00:01.00]search 命中"},
+						{TrackName: "晴天", ArtistName: "周杰倫", SyncedLyrics: "[00:01.00]search 命中"},
 					})
 				}
 			}))
@@ -247,7 +247,7 @@ func TestFetchRetryOn429(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(lrclibSong{TrackName: "t", SyncedLyrics: "[00:01.00]plain text"})
+		_ = json.NewEncoder(w).Encode(lrclibSong{TrackName: "t", Duration: 10, SyncedLyrics: "[00:01.00]plain text"})
 	}))
 	defer server.Close()
 

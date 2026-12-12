@@ -93,11 +93,11 @@ func (c *Client) Fetch(ctx context.Context, track model.Track) (FetchResult, err
 
 // FetchForQuery 用外部清洗后的 title/artist 重查 lrclib（AI 增强路径）：
 // /api/get 优先（lrclib 服务端 ±2s 匹配，天然满足严格阈值），降级
-// /api/search 并以 maxAIDurationDelta 严格筛选（差距最小者优先，
+// /api/search 并以 maxDurationDelta 严格筛选（差距最小者优先，
 // 全部超限视为无歌词）。artist 为空时跳过 get 直接 search。
 func (c *Client) FetchForQuery(ctx context.Context, title, artist string, duration float64) (*Lyrics, error) {
 	track := model.Track{Title: title, Artist: artist, Duration: duration}
-	return c.fetchOne(ctx, track, title, artist != "", maxAIDurationDelta)
+	return c.fetchOne(ctx, track, title, artist != "", maxDurationDelta)
 }
 
 // fetchOne 对单个候选标题查询：withArtist=true 且时长已知时先 /api/get
@@ -119,8 +119,8 @@ func (c *Client) fetchOne(ctx context.Context, track model.Track, cand string, w
 		u := base + "/api/get?" + q.Encode()
 		err := c.do(ctx, u, &song)
 		if err == nil {
-			// get 命中同样受 maxDelta 约束（确定性路径 30s 与 lrclib ±2s
-			// 契约兼容；AI 路径 3s 防御非标准服务端不遵守契约的情况）。
+			// get 命中同样受 maxDelta 约束（±3s 与 lrclib ±2s 契约兼容，
+			// 也防御非标准服务端不遵守契约的情况）。
 			if ly := songToLyrics(song); ly != nil && math.Abs(song.Duration-track.Duration) <= maxDelta {
 				return ly, nil
 			}
@@ -273,19 +273,15 @@ func songToLyrics(s lrclibSong) *Lyrics {
 	return nil
 }
 
-// maxDurationDelta 确定性路径时长匹配阈值（秒）：偏差超过即视为不同
-// 曲目，排除。音频/MV 片头偏移通常 ≤30s（实测晴天 MV 319s vs lrclib
-// 300s，Δ=19s 属同曲应命中）；现场版/错歌偏差通常 >60s，应排除。
-const maxDurationDelta = 30.0
-
-// maxAIDurationDelta AI 增强路径时长匹配阈值（秒，用户明确要求）：
-// AI 清洗后的查询结果必须与目标时长差距 ≤3s 才采用——AI 结果本身
-// 可能张冠李戴（同名翻唱/现场版），时长是最可靠的判别信号，
-// 差距过大宁可不显示歌词。
-const maxAIDurationDelta = 3.0
+// maxDurationDelta 全链路时长匹配阈值（秒，用户明确要求 ±3s）：候选
+// 时长与目标差距超过 3s 即视为不同曲目（同名翻唱/现场/错歌），排除，
+// 宁可不显示歌词。确定性路径曾放宽到 30s 以兼容 MV 片头偏移，实测会
+// 把不相关/同名异曲的歌词误配进来（如 253s 中文歌配上 257s 的西语歌），
+// 已统一收紧。
+const maxDurationDelta = 3.0
 
 // chooseBest 在搜索结果中选最佳：跳过纯器乐与时长偏差超过阈值的条目，
-// 选时长与目标最接近的（确定性路径阈值 30s）。
+// 选时长与目标最接近的（阈值 ±3s）。
 func chooseBest(songs []lrclibSong, track model.Track) *Lyrics {
 	return chooseBestWithin(songs, track, maxDurationDelta)
 }

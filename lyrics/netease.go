@@ -18,8 +18,10 @@ type cnSong struct {
 	Duration float64 // 时长（秒）；未知 = 0
 }
 
-// cnLyricSource 中文歌词源抽象（网易云/QQ 音乐），匿名接口无需登录。
+// cnLyricSource 同步歌词源抽象（网易云/QQ 音乐/酷狗/咪咕），匿名接口
+// 无需登录。Name 用于日志定位失败的源。
 type cnLyricSource interface {
+	Name() string
 	Search(ctx context.Context, title, artist string) ([]cnSong, error)
 	Lyric(ctx context.Context, id string) (*Lyrics, error)
 }
@@ -51,6 +53,9 @@ func NewNeteaseClientWithBaseURL(baseURL string) *NeteaseClient {
 		client:  &http.Client{Timeout: 10 * time.Second},
 	}
 }
+
+// Name 实现 cnLyricSource。
+func (c *NeteaseClient) Name() string { return "网易云" }
 
 // neteaseSearchResp 网易云搜索响应结构。
 type neteaseSearchResp struct {
@@ -163,48 +168,49 @@ func NewQQMusicClientWithBaseURL(baseURL string) *QQMusicClient {
 	}
 }
 
-// qqSearchResp QQ 音乐搜索响应结构。
-type qqSearchResp struct {
+// Name 实现 cnLyricSource。
+func (c *QQMusicClient) Name() string { return "QQ 音乐" }
+
+// qqSmartboxResp QQ 音乐联想搜索响应。旧版 client_search_cp 接口现已返回
+// 500、musicu.fcg 的 DoSearchForQQMusicDesktop 返回 code=2001（需登录），
+// smartbox 是当前仍匿名可用的入口（返回歌名/歌手/songmid，无时长）。
+type qqSmartboxResp struct {
 	Code int `json:"code"`
 	Data struct {
 		Song struct {
-			List []struct {
-				Songmid  string `json:"songmid"`
-				Songname string `json:"songname"`
-				Singer   []struct {
-					Name string `json:"name"`
-				} `json:"singer"`
-				Interval int `json:"interval"` // 秒
-			} `json:"list"`
+			ItemList []struct {
+				Mid    string `json:"mid"`
+				Name   string `json:"name"`
+				Singer string `json:"singer"`
+			} `json:"itemlist"`
 		} `json:"song"`
 	} `json:"data"`
 }
 
-// Search 搜索歌曲（关键词 = title + artist）。
+// Search 用联想搜索接口检索歌曲（关键词 = title + artist）。该接口不返回
+// 时长（Duration=0），由歌词快照的时长规则决定是否可用：歌名 + 歌手双
+// 匹配时允许时长未知（见 fetchSyncedFrom）。
 func (c *QQMusicClient) Search(ctx context.Context, title, artist string) ([]cnSong, error) {
 	q := url.Values{}
 	q.Set("format", "json")
-	q.Set("w", strings.TrimSpace(title+" "+artist))
-	q.Set("n", "5")
-	u := c.baseURL + "/soso/fcgi-bin/client_search_cp?" + q.Encode()
-	var resp qqSearchResp
+	q.Set("inCharset", "utf-8")
+	q.Set("outCharset", "utf-8")
+	q.Set("platform", "yqq")
+	q.Set("key", strings.TrimSpace(title+" "+artist))
+	u := c.baseURL + "/splcloud/fcgi-bin/smartbox_new.fcg?" + q.Encode()
+	var resp qqSmartboxResp
 	if err := c.do(ctx, u, &resp); err != nil {
 		return nil, err
 	}
 	if resp.Code != 0 {
 		return nil, fmt.Errorf("QQ 音乐搜索失败: code=%d", resp.Code)
 	}
-	songs := make([]cnSong, 0, len(resp.Data.Song.List))
-	for _, s := range resp.Data.Song.List {
-		song := cnSong{
-			ID:       s.Songmid,
-			Title:    s.Songname,
-			Duration: float64(s.Interval),
+	songs := make([]cnSong, 0, len(resp.Data.Song.ItemList))
+	for _, s := range resp.Data.Song.ItemList {
+		if s.Mid == "" || s.Name == "" {
+			continue
 		}
-		if len(s.Singer) > 0 {
-			song.Artist = s.Singer[0].Name
-		}
-		songs = append(songs, song)
+		songs = append(songs, cnSong{ID: s.Mid, Title: s.Name, Artist: s.Singer})
 	}
 	return songs, nil
 }
