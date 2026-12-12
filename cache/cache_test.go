@@ -532,8 +532,9 @@ func TestCacheAsyncDifferentIDs(t *testing.T) {
 	callsFile := filepath.Join(dir, "calls")
 	cm := newTestManagerWithYtdlp(t, Options{Enabled: true, MaxEntries: 100, Dir: dir},
 		writeFakeYtDlp(t, fakeYtDlpBody(fakeAudioOut+"\n"+callCounterBody())))
+	var dones []<-chan struct{}
 	for _, id := range []string{"id-1", "id-2", "id-3"} {
-		cm.CacheAsync(model.Track{ID: id, URL: "https://youtube.com/watch?v=" + id})
+		dones = append(dones, cm.CacheAsync(model.Track{ID: id, URL: "https://youtube.com/watch?v=" + id}))
 	}
 	// 等 3 个脚本调用全部到达
 	deadline := time.Now().Add(5 * time.Second)
@@ -545,6 +546,15 @@ func TestCacheAsyncDifferentIDs(t *testing.T) {
 	}
 	if got := callCount(callsFile); got != 3 {
 		t.Errorf("脚本调用次数 = %d, want 3", got)
+	}
+	// 等三个下载全部结束（含注册）：否则 t.TempDir 清理会与下载 goroutine
+	// 写文件竞态（darwin 实测 RemoveAll: directory not empty）。
+	for _, done := range dones {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("下载完成信号未到达（超时）")
+		}
 	}
 }
 

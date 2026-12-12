@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"runtime"
 	"testing"
 )
 
@@ -56,6 +57,9 @@ func TestParseYTDLPEntriesSkipsGarbage(t *testing.T) {
 }
 
 func TestSearchAllRunsThreeCategories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 无法执行 POSIX sh 假 yt-dlp 脚本（%1 not a valid Win32 application），skip")
+	}
 	a := NewYouTubeAdapter(writeScript(t, `#!/bin/sh
 case "$*" in
 *EgIQAw*) cat <<'EOF'
