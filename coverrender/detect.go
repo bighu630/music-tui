@@ -14,18 +14,14 @@ type Mode int
 const (
 	// ModeHalf 半块自绘回退（任何终端可用，纯 256 色 SGR，布局恒定）。
 	ModeHalf Mode = iota
-	// ModeKitty kitty 图形协议（APC 传输 + Unicode 占位符网格 + 放置；内联于布局流）。
+	// ModeKitty Kitty 图形协议与 Unicode 占位符网格。
 	ModeKitty
-	// ModeSixel sixel 协议（全帧画布 DCS；由集成层外带绝对定位写出）。
-	ModeSixel
 )
 
 func (m Mode) String() string {
 	switch m {
 	case ModeKitty:
 		return "kitty"
-	case ModeSixel:
-		return "sixel"
 	default:
 		return "halfblocks"
 	}
@@ -48,20 +44,14 @@ var (
 // DetectMode 探测当前终端适用的封面渲染方式（进程级缓存，env 在测试中注入后须
 // ResetModeCacheForTests）。判定顺序（高→低）：
 //
-//  1. 显式环境变量 MUSIC_TUI_COVER（kitty / sixel / halfblocks，大小写不敏感，
-//     其他值忽略继续）：测试注入与用户强制手段。
+//  1. 显式环境变量 MUSIC_TUI_COVER（kitty / halfblocks，大小写不敏感）。
 //  2. 非交互（stdin 非 TTY，测试/CI/管道）→ ModeHalf：探测不了能力，不冒险。
 //  3. tmux/screen 内 → ModeHalf：图形协议无法可靠穿透（无 passthrough 桥接时
 //     外层不识别协议会把载荷当字面文本打印）。需要时用 MUSIC_TUI_COVER 显式强制。
 //  4. 启动期能力查询结果（QueryCapability，真实终端应答）：kitty → ModeKitty。
-//     sixel 不从此处启用（见下注）。
 //  5. 环境提示：KITTY_WINDOW_ID 非空 / TERM_PROGRAM ∈ {ghostty,wezterm,rio} /
 //     TERM 含 "kitty" → ModeKitty。
-//  6. 默认 ModeHalf（半导体像素风）。
-//
-// 注：sixel 仅在 MUSIC_TUI_COVER=sixel 显式强制时使用——foot 等网格驻留型终端在
-// 图像区域写入任何字符即擦除（歌词行重写 → 闪没），自动启用经验不可靠；需要
-// sixel 的用户在确认自己的终端可持久（覆盖型，如 konsole）后以 env 开启。
+//  6. 默认 ModeHalf（半块字符画）。
 func DetectMode() Mode {
 	modeOnce.Do(func() { modeVal = computeMode() })
 	return modeVal
@@ -73,9 +63,7 @@ func computeMode() Mode {
 		switch v {
 		case "kitty":
 			return ModeKitty
-		case "sixel":
-			return ModeSixel
-		case "halfblocks":
+		case "halfblocks", "sixel": // 旧配置使用马赛克封面
 			return ModeHalf
 		}
 	}
@@ -105,11 +93,6 @@ func computeMode() Mode {
 		return ModeHalf
 	}
 	// 4. 启动期能力查询结果（真实终端应答，优先于环境提示）
-	//    kitty：内联占位符协议稳定可用。
-	//    sixel：**不自动启用**——foot 等网格驻留型终端在图像区域任何字符写入时
-	//    都会擦除图像（foot 源码 sixel.c: sixel_overwrite_by_row），行重写（歌词
-	//    切换）即闪没；仅 konsole 等少数覆盖型终端能持久。需显式
-	//    MUSIC_TUI_COVER=sixel 强制（覆盖型终端用户自己确认后启用）。
 	if capabilityMode == ModeKitty {
 		return ModeKitty
 	}
@@ -129,8 +112,6 @@ func computeMode() Mode {
 	if strings.Contains(t, "kitty") {
 		return ModeKitty
 	}
-	// 6. 默认（含 foot/mlterm/sixel 等六边形终端）：像素风（半块自绘）——
-	//    sixel 需 MUSIC_TUI_COVER=sixel 显式强制
 	return ModeHalf
 }
 
@@ -143,7 +124,7 @@ func isTrustedKittyEnv() bool {
 	// Gi 兜底：kitty 独有响应前缀，ENODATA 亦含 Gi，避免载荷微差回落 halfblocks
 	// （修复前 f=32+AAAA 仅 3 字节 <4 触发 ENODATA，参考 go-termimg f=24 使 3 字节满足）
 	// ENOSUPPORT 表示不支持 kitty 图形协议，不视为可信
-	if !strings.Contains(lastQueryRaw, "ENOSUPPORT") && (strings.Contains(lastQueryRaw, "OK") || strings.Contains(lastQueryRaw, "Gi=") || strings.Contains(lastQueryRaw, "_Gi")) {
+	if isKittyResponse(lastQueryRaw) {
 		return true
 	}
 	t := strings.ToLower(os.Getenv("TERM"))

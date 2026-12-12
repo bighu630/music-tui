@@ -1355,6 +1355,11 @@ func (m Model) View() tea.View {
 	body = m.padBody(body)
 	out := "\n" + m.tabBar() + "\n" + body + "\n" + m.statusBarView()
 	out = m.overlayToast(out)
+	if m.plPicker == nil && m.current == pageHome && m.home.state.Track != nil &&
+		m.home.kittyPayload != "" && !m.home.coverFallback && !m.home.coverHidden() {
+		// Ultraviolet consumes the leading graphics commands separately from the text grid.
+		out = m.home.kittyPayload + out
+	}
 	v := tea.NewView(out)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion

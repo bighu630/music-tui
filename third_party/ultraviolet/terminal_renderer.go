@@ -146,6 +146,7 @@ type TerminalRenderer struct {
 	atPhantom        bool         // whether the cursor is out of bounds and at a phantom cell
 	lineHadWide      bool         // whether the line currently being transformed contained a wide cell
 	logger           Logger       // The logger used for debugging.
+	kittyGraphics    string       // last image upload queued for terminal output
 
 	// profile is the color profile to use when downsampling colors. This is
 	// used to determine the appropriate color the terminal can display.
@@ -1133,9 +1134,17 @@ func (s *TerminalRenderer) clearUpdate(newbuf *RenderBuffer) {
 		// bugs.
 		s.clearBelow(newbuf, blank, 0)
 	}
+	s.renderKittyGraphics(newbuf.kittyGraphics)
 	nonEmpty = s.clearBottom(newbuf, nonEmpty)
 	for i := 0; i < nonEmpty && i < newbuf.Height(); i++ {
 		s.transformLine(newbuf, i)
+	}
+}
+
+func (s *TerminalRenderer) renderKittyGraphics(payload string) {
+	if payload != "" && payload != s.kittyGraphics {
+		_, _ = s.buf.WriteString(payload)
+		s.kittyGraphics = payload
 	}
 }
 
@@ -1220,9 +1229,12 @@ func (s *TerminalRenderer) Render(newbuf *RenderBuffer) {
 	}
 
 	if s.clear { //nolint:nestif
+		// A full terminal erase can discard image placements. Upload after the erase.
+		s.kittyGraphics = ""
 		s.clearUpdate(newbuf)
 		s.clear = false
 	} else if touchedLines > 0 {
+		s.renderKittyGraphics(newbuf.kittyGraphics)
 		// On Windows, there's a bug with Windows Terminal where [ansi.DECSTBM]
 		// misbehaves and moves the cursor outside of the scrolling region. For
 		// now, we disable the optimizations completely on Windows.

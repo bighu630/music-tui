@@ -196,17 +196,9 @@ type homeModel struct {
 	aiTitle  string
 	aiArtist string
 
-	coverRenderCache string   // 封面渲染缓存：setCover 时渲染一次（固定 30×17，与终端尺寸无关）
-	coverFallback    bool     // 封面加载失败 → 占位框
-	coverMode        uint8    // 当前封面渲染模式（0=半块/1=kitty/2=sixel；与 coverrender.Mode 对应）
-	kittySeq         int      // kitty 重发计数：中间区重建时 +1，注入封面末行使 a=p 重触发（见 coverView）
-
-	// sixel 外带覆盖状态：布局只放半块色块，六边形 DCS 在 view() 内按屏幕绝对坐标
-	// 直接写 stdout（像素驻留覆于文本之上，见 ui/coveroverlay.go）。指针共享：
-	// view() 是值接收者，状态变更必须落在共享指针上才能跨渲染循环持久。
-	sixelPayload string     // 全帧 DCS 载荷（空 = 无六像素材质）
-	sixelRedrawPending bool // deprecated: 已迁移至 sixelSt.pending，保留兼容（双写）
-	sixelSt      *sixelState   // 写出状态（token/位置/gen/pending）：view() 内变更，指针可见
+	coverRenderCache string // 封面网格缓存（固定 30×17）
+	coverFallback    bool   // 封面加载失败 → 占位框
+	kittyPayload     string // 图像传输与虚拟放置命令，由终端渲染器去重
 
 	// windowHeight 整个终端窗口高度（root 在 WindowSizeMsg 时注入 msg.Height，
 	// 非页面高度 m.height=窗口高-4）。封面隐藏判定按整个窗口尺寸计算（用户需求：
@@ -231,7 +223,6 @@ func newHomeModel(p player.Player) homeModel {
 		lyricView:   viewport.New(),
 		lyricsState: lyricsNone,
 		currentLine: -1,
-		sixelSt:      &sixelState{},
 	}
 }
 
@@ -308,32 +299,32 @@ func (m homeModel) Update(msg tea.Msg) (homeModel, tea.Cmd) {
 			}
 			switch {
 			case pageY == m.height-2:
-			// 进度条行：点击列 ∈ [0, barW) → seek 到对应百分比位置
-			if m.state.Track == nil {
+				// 进度条行：点击列 ∈ [0, barW) → seek 到对应百分比位置
+				if m.state.Track == nil {
+					return m, nil
+				}
+				barW := m.progressBarWidth()
+				if mPos.X >= 0 && mPos.X < barW {
+					return m, seekCmd(m.player, progressClickPercent(mPos.X, barW)*m.state.Duration)
+				}
 				return m, nil
-			}
-			barW := m.progressBarWidth()
-			if mPos.X >= 0 && mPos.X < barW {
-				return m, seekCmd(m.player, progressClickPercent(mPos.X, barW)*m.state.Duration)
-			}
-			return m, nil
-		case pageY == m.height-1:
-			// 按钮行：左信息区不响应；中栏三键 + 右栏模式按钮。
-			if m.state.Track == nil {
+			case pageY == m.height-1:
+				// 按钮行：左信息区不响应；中栏三键 + 右栏模式按钮。
+				if m.state.Track == nil {
+					return m, nil
+				}
+				lay := m.controlBarLayout(m.width)
+				switch {
+				case hitBtn(mPos.X, lay.centerStart+btnPrevRel):
+					return m, emitPrevTrack()
+				case hitBtn(mPos.X, lay.centerStart+btnToggleRel):
+					return m, emitTogglePlay()
+				case hitBtn(mPos.X, lay.centerStart+btnNextRel):
+					return m, emitNextTrack()
+				case mPos.X >= lay.rightStart && mPos.X < lay.rightStart+ansi.StringWidth(m.modeRightText())+2:
+					return m, emitToggleMode()
+				}
 				return m, nil
-			}
-			lay := m.controlBarLayout(m.width)
-			switch {
-			case hitBtn(mPos.X, lay.centerStart+btnPrevRel):
-				return m, emitPrevTrack()
-			case hitBtn(mPos.X, lay.centerStart+btnToggleRel):
-				return m, emitTogglePlay()
-			case hitBtn(mPos.X, lay.centerStart+btnNextRel):
-				return m, emitNextTrack()
-			case mPos.X >= lay.rightStart && mPos.X < lay.rightStart+ansi.StringWidth(m.modeRightText())+2:
-				return m, emitToggleMode()
-			}
-			return m, nil
 			}
 		default:
 			return m, nil
@@ -359,7 +350,7 @@ func (m homeModel) resetForTrack(track *model.Track) homeModel {
 	m.lyricView.SetContent("")
 	m.coverRenderCache = ""
 	m.coverFallback = false
-	m = m.clearSixel() // 切歌：清除已绘制的六像素，等待新封面
+	m.kittyPayload = ""
 	m.middleCache = "" // 内容全部作废：中间区缓存失效（loading 态读取时也跳过）
 	m.aiTitle, m.aiArtist = "", ""
 	m.lyricOffset = 0 // 换歌：歌词时间偏移清零（新曲从头累计）
@@ -531,83 +522,36 @@ func (m homeModel) currentLyricText() string {
 }
 
 // setCover 应用封面结果（root 已校验 trackID 匹配）。
-// 渲染三模式（coverrender.DetectMode）：
-//   - kitty：coverRenderCache = 行内协议序列（APC 零宽、17×30 网格，直通终端），
-//     布局文本流内即可显示图像（见 coverrender 包注释）；
-//   - sixel：coverRenderCache = 半块自绘色块（布局底座），六边形 DCS 由
-//     view() 按屏幕绝对坐标外带写出（像素覆于半块之上，不占文本流）；
-//   - halfblocks：coverRenderCache = 半块自绘（任何终端可用）。
 func (m homeModel) setCover(trackID, path string, err error) homeModel {
 	if m.state.Track == nil {
 		return m
 	}
+	m.kittyPayload = ""
+	m.coverFallback = true
 	if err != nil {
-		m.clearSixel() // 回退：清除已绘制的六像素
-		m.coverFallback = true
 		return m.rebuildMiddleCache()
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		m.clearSixel()
-		m.coverFallback = true
 		return m.rebuildMiddleCache()
 	}
 	defer f.Close()
 	img, _, err := image.Decode(f)
 	if err != nil {
-		m.clearSixel()
-		m.coverFallback = true
 		return m.rebuildMiddleCache()
 	}
 	mode := coverrender.DetectMode()
-	m.coverMode = uint8(mode)
 	logger.Info("封面探测: TERM=%q TERM_PROGRAM=%q TMUX=%q KITTY_WINDOW_ID=%q → 模式 %v",
 		os.Getenv("TERM"), os.Getenv("TERM_PROGRAM"), os.Getenv("TMUX"), os.Getenv("KITTY_WINDOW_ID"), mode)
 	logger.Info("封面渲染模式: %v (track=%s path=%s)", mode, trackID, path)
-	switch mode {
-	case coverrender.ModeKitty:
-		// 行内 kitty 序列：APC 零宽、占位符网格 17×30，直通终端显示
+	if mode == coverrender.ModeKitty {
 		cellW, cellH := coverrender.FontCellSize()
-		s := coverrender.Kitty(img, coverW, coverH, cellW, cellH)
-		logger.Debug("kitty 序列生成: %d 字节 %d 行 (cell %dx%d)", len(s), strings.Count(s, "\n")+1, cellW, cellH)
-		if s == "" {
-			m.coverFallback = true
-			return m.rebuildMiddleCache()
-		}
-		m.clearSixel()
-		m.coverRenderCache = s
-		m.coverFallback = false
-		return m.rebuildMiddleCache()
-	case coverrender.ModeSixel:
-		// 布局底座 = 空白 30×17 格（不画任何文本/SGR——六色图像覆盖其上，
-		// 文本底座会把图像区域整块涂掉/干扰显示）；DCS 由 view() 外带写出
-		cellW, cellH := coverrender.FontCellSize()
-		m.sixelPayload = coverrender.Sixel(img, coverW, coverH, cellW, cellH)
-		logger.Debug("sixel 载荷生成: %d 字节 (cell %dx%d, 前缀 %q)",
-			len(m.sixelPayload), cellW, cellH, m.sixelPayload[:8])
-		if st := m.sixelSt; st != nil {
-			st.mu.Lock()
-			st.token = "" // 强制下次 view() 重写（含清旧景）
-			st.drawn = false
-			st.gen++
-			st.pending = false // token 变化分支会下一帧被 rebuildMiddleCache 的 pending=true 覆盖（延迟重画）
-			st.mu.Unlock()
-		}
-		s := blankCoverGrid(coverW, coverH)
-		m.coverRenderCache = s
-		m.coverFallback = false
-		return m.rebuildMiddleCache()
-	default: // halfblocks 回退
-		m.clearSixel()
-		s := coverrender.HalfBlocks(img, coverW, coverH)
-		if s == "" {
-			m.coverFallback = true
-			return m.rebuildMiddleCache()
-		}
-		m.coverRenderCache = s
-		m.coverFallback = false
-		return m.rebuildMiddleCache()
+		m.kittyPayload, m.coverRenderCache = coverrender.KittyImage(img, coverW, coverH, cellW, cellH)
+	} else {
+		m.coverRenderCache = coverrender.HalfBlocks(img, coverW, coverH)
 	}
+	m.coverFallback = m.coverRenderCache == ""
+	return m.rebuildMiddleCache()
 }
 
 // setSize 响应窗口尺寸变化。
@@ -695,9 +639,6 @@ func (m *homeModel) scrollLyricsTo(idx int) {
 // 无曲目空态：全屏居中提示；有曲目：中间区（封面+歌词）+ 底部进度条行
 // + 底部按钮行。
 func (m homeModel) view() string {
-	// 六像覆盖层：在布局文本流之外把封面图像画到屏幕绝对坐标上
-	// （sixel 模式；kitty 走行内序列、半块走纯文本，均无需此步）。
-	m.ensureSixel()
 	if m.state.Track == nil {
 		hint := lipgloss.NewStyle().
 			Faint(true).
@@ -805,21 +746,6 @@ func (m homeModel) rebuildMiddleCache() homeModel {
 	m.middleCacheW = m.width
 	m.middleCacheH = m.middleHeight()
 	m.middleCacheHide = m.coverHidden()
-	// kitty 网格驻留：歌词高亮滚动会整行重写封面区（覆盖格即擦除图像）。序列末行
-	// 携 a=p 放置命令——重建时递增计数，coverView 注入末行变体 token 强制该行
-	// 重发，a=p 在擦除行之后重新触发、同一帧内恢复图像（无闪烁）。
-	if m.coverMode == 1 && m.coverRenderCache != "" && !m.coverHidden() {
-		m.kittySeq++
-	}
-	// 中间区内容变化 → 封面行可能被帧差量重写（foot 网格驻留型六边形会被重写
-	// 擦除，konsole/kitty 覆盖型不受影响）：标记需延迟重画（ensureSixel 消费）。
-	if m.coverMode == 2 && m.sixelPayload != "" && !m.coverHidden() {
-		if m.sixelSt != nil {
-			m.sixelSt.mu.Lock()
-			m.sixelSt.pending = true
-			m.sixelSt.mu.Unlock()
-		}
-	}
 	return m
 }
 
@@ -994,17 +920,6 @@ func (m homeModel) coverView() string {
 	var s string
 	if !m.coverFallback && m.coverRenderCache != "" {
 		s = m.coverRenderCache
-		// kitty：网格驻留图像会被歌词行重写擦除。序列末行携带 a=p 放置命令；
-		// 重建计数变化时向末行注入一个零宽前景色 token，使该行字节与上一渲染
-		// 不同 → 帧差量重发末行 → a=p 在擦除行之后重新触发 → 同一帧恢复图像。
-		// （token 为纯色设置+复位，宽度 0，无可见影响；图像已覆盖该行区域。）
-		if m.coverMode == 1 && m.kittySeq > 0 {
-			if lines := strings.Split(s, "\n"); len(lines) == coverH {
-				c := 16 + (m.kittySeq % 216)
-				lines[coverH-1] = fmt.Sprintf("\x1b[38;5;%dm\x1b[0m", c) + lines[coverH-1]
-				s = strings.Join(lines, "\n")
-			}
-		}
 	} else {
 		s = lipgloss.NewStyle().
 			Width(coverW).

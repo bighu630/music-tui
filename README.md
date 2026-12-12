@@ -82,21 +82,17 @@ go build -o music-tui .
 
 | 变量                | 取值                        | 说明                                              |
 | ------------------- | --------------------------- | ------------------------------------------------- |
-| `MUSIC_TUI_COVER`   | `kitty` / `sixel` / `halfblocks` | 强制渲染方式；`sixel` 需在支持并持久显示的终端上使用（见下） |
+| `MUSIC_TUI_COVER`   | `kitty` / `halfblocks` | 强制使用 Kitty 真图或半块字符马赛克 |
 | `MUSIC_TUI_CELL_W`  | 正整数（像素）              | 覆盖终端字符格宽度（协议真图尺寸换算用）          |
 | `MUSIC_TUI_CELL_H`  | 正整数（像素）              | 覆盖终端字符格高度                                  |
 
 示例：
 
 ```bash
-MUSIC_TUI_COVER=sixel music-tui   # 在 konsole 等可持久显示图像的终端启用真图
 MUSIC_TUI_COVER=halfblocks music-tui  # 强制像素风（任何终端）
 ```
 
-> **为什么 sixel 默认不自动启用？** 多数终端（含 foot）的图像是“网格驻留”型——
-> 图像区域被写入任何字符（如歌词行刷新）即被擦除，自动启用会导致封面随歌词闪烁/消失，
-> 体验不可靠。kitty 的占位符协议为网格驻留设计（替换单元格、随文本滚动），因此自动启用。
-> 若你的终端（如 konsole）能持久显示 sixel，用 `MUSIC_TUI_COVER=sixel` 显式开启。
+旧配置 `MUSIC_TUI_COVER=sixel` 会显示半块字符马赛克。
 
 ## 🚀 使用方法
 

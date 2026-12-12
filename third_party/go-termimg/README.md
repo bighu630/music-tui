@@ -1,10 +1,5 @@
 <p align="center">
-  <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png" height="400">
-  <source media="(prefers-color-scheme: light)" srcset="docs/logo-light.png" height="400">
-  <img alt="Fallback logo" src="docs/logo-dark.png" height="400">
-</picture>
-
+  <!-- 上游 logo 图片（docs/logo-*.png，体积大）已从本仓库剔除，见 .gitignore -->
   <h4><p align="center">Modern terminal image library for Go</p></h4>
   <p align="center">
     <a href="https://github.com/blacktop/go-termimg/actions" alt="Actions">

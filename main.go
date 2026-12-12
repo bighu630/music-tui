@@ -187,7 +187,7 @@ func run() error {
 	// ——Tab 悬停高亮随之下线（AllMotion 下鼠标任何移动都产生 MouseMsg → 全量
 	// View 渲染，CPU 热点 3；悬停高亮与 CPU 目标不可兼得，取舍以 CPU 为准）。
 	// 终端图形能力查询（封面渲染用）：必须在 TUI 接管 stdin 之前完成——运行期
-	// 查询会与输入循环抢读。DA1（sixel）/ kitty 图形查询超时 250ms，无应答忽略。
+	// 查询会与输入循环抢读。Kitty 图形查询超时 250ms，无应答忽略。
 	if mode, ok := coverrender.QueryCapability(250 * time.Millisecond); ok {
 		coverrender.SetCapability(mode)
 		logger.Info("终端能力查询: %v（应答 %q）", mode, coverrender.LastQueryRaw())
@@ -205,11 +205,6 @@ func run() error {
 			coverrender.SetTMUXKittyRelay(true)
 			logger.Info("tmux 外层终端 %q 支持 kitty，允许中继", termName)
 		}
-	}
-	// 六边形 cell 高度自校准：画已知像素高测试图 + DSR 实测占用行数反推真实
-	// cell 像素（ioctl 物理像素在 wayland 缩放下偏大；CSI 16t 部分终端不支持）。
-	if w, h, rows, ok := coverrender.CalibrateCellSize(250 * time.Millisecond); ok {
-		logger.Info("cell 自校准: %dx%d（测试图 %dpx 占用 %d 行）", w, h, 96, rows)
 	}
 	p := tea.NewProgram(model)
 	if _, err := p.Run(); err != nil {

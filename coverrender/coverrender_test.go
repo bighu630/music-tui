@@ -58,8 +58,11 @@ func TestDetectModeDefault(t *testing.T) {
 }
 
 func TestDetectModeEnvOverride(t *testing.T) {
-	for _, tc := range []struct{ env string; want Mode }{
-		{"kitty", ModeKitty}, {"sixel", ModeSixel}, {"halfblocks", ModeHalf},
+	for _, tc := range []struct {
+		env  string
+		want Mode
+	}{
+		{"kitty", ModeKitty}, {"sixel", ModeHalf}, {"halfblocks", ModeHalf},
 		{"KITTY", ModeKitty}, // 大小写不敏感
 	} {
 		t.Run(tc.env, func(t *testing.T) {
@@ -102,12 +105,12 @@ func TestDetectModeHints(t *testing.T) {
 			t.Errorf("TERM_PROGRAM=ghostty → %v, want kitty", m)
 		}
 	})
-	t.Run("foot 默认像素风（sixel 需 env 强制）", func(t *testing.T) {
+	t.Run("foot 默认像素风", func(t *testing.T) {
 		t.Setenv("TERM", "foot")
 		t.Setenv("TERM_PROGRAM", "")
 		ResetModeCacheForTests()
 		if m := DetectMode(); m != ModeHalf {
-			t.Errorf("TERM=foot → %v, want half（sixel 不自动）", m)
+			t.Errorf("TERM=foot → %v, want half", m)
 		}
 	})
 	t.Run("tmux + KITTY_WINDOW_ID → kitty（外层确证）", func(t *testing.T) {
@@ -220,44 +223,6 @@ func TestKittyEdgeCases(t *testing.T) {
 	}
 }
 
-// ---- sixel 序列 ----
-
-func TestSixelSequence(t *testing.T) {
-	img := gradientImg(128, 72)
-	out := Sixel(img, 30, 17, 8, 16)
-	if !strings.HasPrefix(out, "\x1bPq") {
-		t.Fatalf("应为 DCS 前缀 \\x1bPq, got %q", out[:8])
-	}
-	if !strings.HasSuffix(out, "\x1b\\") {
-		t.Error("应为 DCS 后缀 \\x1b\\")
-	}
-	// 不含换行（外带定位载荷；行契约由集成层处理）
-	if strings.Contains(out, "\n") {
-		t.Error("Sixel 载荷不应含换行")
-	}
-	// 基本结构：色定义 #N;2;R;G;B 与像素字符 '?'..'~'
-	if !strings.Contains(out, "#") || !strings.Contains(out, ";2;") {
-		t.Error("应有色定义（#N;2;R;G;B）")
-	}
-	hasPixel := false
-	for _, r := range out {
-		if r >= '?' && r <= '~' {
-			hasPixel = true
-			break
-		}
-	}
-	if !hasPixel {
-		t.Error("应有 sixel 像素字符（'?'..'~'）")
-	}
-}
-
-func TestSixelClear(t *testing.T) {
-	out := SixelClear(30, 17, 8, 16)
-	if !strings.HasPrefix(out, "\x1bPq") || !strings.HasSuffix(out, "\x1b\\") {
-		t.Fatalf("SixelClear 应为合法 DCS, got %q", out[:10])
-	}
-}
-
 // ---- 半块渲染 ----
 
 func TestHalfBlocksGrid(t *testing.T) {
@@ -360,11 +325,12 @@ func ansiSGRCodes(s string) [][]string {
 	}
 	return out
 }
+
 // ---- 能力查询与缓存注入 ----
 
 // TestDetectModeCapability 回归：真实终端应答优先于环境提示——
 // 用户的 foot 配置 TERM=xterm-256color（无 TERM_PROGRAM），环境提示不可靠，
-// 靠启动期能力查询（SetCapability）确认 sixel/kitty。
+// 靠启动期能力查询（SetCapability）确认 Kitty。
 func TestDetectModeCapability(t *testing.T) {
 	old := stdinIsTTY
 	stdinIsTTY = func() bool { return true }
@@ -388,42 +354,24 @@ func TestDetectModeCapability(t *testing.T) {
 			t.Errorf("xterm-256color 无应答应 half → %v", m)
 		}
 	})
-	t.Run("sixel 能力应答不自动启用（六边形网格驻留擦除问题）", func(t *testing.T) {
-		ResetModeCacheForTests()
-		SetCapability(ModeSixel)
-		if m := DetectMode(); m != ModeHalf {
-			t.Errorf("capability=sixel 不应自动启用 → %v（需 env 强制）", m)
-		}
-	})
 	t.Run("tmux 内即使有应答也回退", func(t *testing.T) {
 		t.Setenv("TMUX", "/tmp/tmux-x/0,0,0")
 		ResetModeCacheForTests()
-		SetCapability(ModeSixel)
+		SetCapability(ModeKitty)
 		if m := DetectMode(); m != ModeHalf {
 			t.Errorf("TMUX 内应 half（capability 也回退）→ %v", m)
-		}
-	})
-	t.Run("env 强制最高优先（sixel 显式开启）", func(t *testing.T) {
-		t.Setenv("TMUX", "")
-		t.Setenv("MUSIC_TUI_COVER", "sixel")
-		ResetModeCacheForTests()
-		if m := DetectMode(); m != ModeSixel {
-			t.Errorf("MUSIC_TUI_COVER=sixel 应启用 → %v", m)
 		}
 	})
 	t.Run("env 强制 halfblocks 覆盖 capability", func(t *testing.T) {
 		t.Setenv("MUSIC_TUI_COVER", "halfblocks")
 		ResetModeCacheForTests()
-		SetCapability(ModeSixel)
+		SetCapability(ModeKitty)
 		if m := DetectMode(); m != ModeHalf {
 			t.Errorf("MUSIC_TUI_COVER=halfblocks 应覆盖 → %v", m)
 		}
 	})
 }
 
-// TestQueryCapabilityResponse 解析模拟应答（注入 stdin 读取不便——QueryCapability
-// 直接读 os.Stdin；此处验证应答判定的纯逻辑：SetCapability 注入等价路径。
-// 应答格式参考：foot/xterm DA1 "\x1b[?62;4;22;...c"；kitty 图形应答 "\x1b_Gi=31;OK\x1b\\"。
 func TestQueryCapabilityResponseFormats(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -434,117 +382,20 @@ func TestQueryCapabilityResponseFormats(t *testing.T) {
 		{"kitty ENODATA 兜底（f=24 前载荷不足场景）", "\x1b_Gi=31;ENODATA:Insufficient image data: 3 < 4\x1b\\", ModeKitty},
 		{"kitty ENODATA 简写", "_Gi=31;ENODATA", ModeKitty},
 		{"kitty ENOSUPPORT 仍 half", "\x1b_Gi=31;ENOSUPPORT:Not supported\x1b\\", ModeHalf},
-		{"DA1 含 4（sixel）", "\x1b[?62;4;22;23c", ModeSixel},
-		{"DA1 无 sixel", "\x1b[?62;22;23c", ModeHalf},
+		{"仅支持 Sixel 的终端", "\x1b[?62;4;22;23c", ModeHalf},
+		{"普通 DA1 应答", "\x1b[?62;22;23c", ModeHalf},
 		{"空应答", "", ModeHalf},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// 判定逻辑与 QueryCapability 内联一致（读 stdin 的 IO 部分无法在
-			// 单元测试中无副作用模拟，此处覆盖字符串判定）
-			s := tc.resp
 			got := ModeHalf
-			switch {
-			case containsStr(s, "OK"):
+			if isKittyResponse(tc.resp) {
 				got = ModeKitty
-			case (containsStr(s, "Gi=") || containsStr(s, "_Gi")) && !containsStr(s, "ENOSUPPORT"):
-				got = ModeKitty
-			case containsStr(s, ";4"):
-				got = ModeSixel
 			}
 			if got != tc.want {
 				t.Errorf("resp %q → %v, want %v", tc.resp, got, tc.want)
 			}
 		})
 	}
-}
-
-func containsStr(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
-}
-
-// TestSixelPassAlignment 回归：颜色分离 pass 方案——每个 pass 恰好输出 boxW 个
-// 像素字符（列位对齐，RLE 展开后计）。早期实现把同列多色掩码连续输出导致列位
-// 膨胀 k 倍、花屏。解析输出：以 '$'（pass 分隔/回行首）与 '-'（band 分隔）切分，
-// 像素字符段（'?'..'~'，含 '!'N 重复前缀展开）长度必须恒 == boxW。
-func TestSixelPassAlignment(t *testing.T) {
-	// 红蓝各半的竖条图：每列同色、列间两色——强制每 band 出现多色多 pass
-	img := image.NewRGBA(image.Rect(0, 0, 16, 8))
-	for y := 0; y < 8; y++ {
-		for x := 0; x < 16; x++ {
-			if x < 8 {
-				img.SetRGBA(x, y, color.RGBA{255, 0, 0, 255})
-			} else {
-				img.SetRGBA(x, y, color.RGBA{0, 0, 255, 255})
-			}
-		}
-	}
-	const w, h = 30, 17
-	out := Sixel(img, w, h, 8, 16)
-	// 去掉 DCS 外壳（\x1bPq / \x1b\），避免头尾转义字节被误计为像素字符
-	out = out[len("\x1bPq") : len(out)-len("\x1b\\")]
-
-	// 解析：逐字符扫描，像素字符段按 '$' 与 '-' 分隔；'!' 重复前缀展开为 N 个
-	// 像素字符。段长（展开后）必须恒 == boxW。
-	boxW := w * 8
-	segLen := 0
-	segs := map[int]int{}
-	flush := func() {
-		if segLen > 0 {
-			segs[segLen]++
-			segLen = 0
-		}
-	}
-	b := []byte(out)
-	for i := 0; i < len(b); {
-		switch {
-		case b[i] == '!':
-			// !N<chr>：重复 N 次
-			j := i + 1
-			n := 0
-			for j < len(b) && b[j] >= '0' && b[j] <= '9' {
-				n = n*10 + int(b[j]-'0')
-				j++
-			}
-			if j < len(b) && n > 0 {
-				segLen += n
-			}
-			i = j + 1
-		case b[i] >= '?' && b[i] <= '~':
-			segLen++
-			i++
-		case b[i] == '$' || b[i] == '-':
-			flush()
-			i++
-		default:
-			i++
-		}
-	}
-	flush()
-	for ln, cnt := range segs {
-		if ln != boxW {
-			t.Errorf("像素字符段长度 = %d（%d 段）, want 恒 %d（列位对齐）", ln, cnt, boxW)
-		}
-	}
-	if len(segs) == 0 {
-		t.Error("应有像素字符段")
-	}
-}
-
-
-// TestSixelPayloadSize 回归：照片类彩色封面（渐变图）载荷必须被量化上限+RLE
-// 压住（早期 216 色全 pass 编码实测 488KB，超长 DCS 与 bubbletea 帧 flush 并发
-// 写 stdout 时字节交错损坏 → 终端丢弃 → 无图）。
-func TestSixelPayloadSize(t *testing.T) {
-	out := Sixel(gradientImg(512, 512), 30, 17, 15, 16) // 对应 450×272 画布
-	if len(out) > 200*1024 {
-		t.Errorf("sixel 载荷 = %d 字节, want < 200KB（量化上限+RLE 未生效？）", len(out))
-	}
-	t.Logf("sixel 载荷 = %d 字节", len(out))
 }
 
 // TestDetectModeTMUXKittyRelay tmux 内 kitty 中继：默认回退半块；确认外层
@@ -595,7 +446,7 @@ func TestDetectModeTMUXKittyRelay(t *testing.T) {
 
 // TestKittyPayloadSizeBound 回归：大 cell（tmux 内 14×27 格 → 显示 420×459px）
 // 传输分辨率封顶到基准 8×16 格（240×272px），载荷从 300-500KB 压到 ~100KB 内
-//（tmux 中继超大 APC 易丢）。
+// （tmux 中继超大 APC 易丢）。
 // TestDetectModeFootLeak 回归：foot 泄漏 KITTY_WINDOW_ID=1（跨会话继承）不应误触发 kitty。
 // 仅当 lastQueryRaw 含 OK 或能力确证时才信任。
 func TestDetectModeFootLeak(t *testing.T) {

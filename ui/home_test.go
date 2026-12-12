@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 
 	"music-tui/coverrender"
@@ -1571,8 +1573,8 @@ func coverModeEnv(t *testing.T, mode string) {
 	})
 }
 
-// TestHomeCoverKittyMode 回归：kitty 模式 — coverRenderCache 为行内协议序列
-// （APC 传输 + U+10EEEE 占位符网格），恒 17 行×30 列 in-flow，布局不塌。
+// TestHomeCoverKittyMode 回归：kitty 模式 — coverRenderCache 为纯占位符网格
+// （恒 17 行×30 列 in-flow），传输载荷 kittyPayload 单独持有（a=t + a=p）。
 func TestHomeCoverKittyMode(t *testing.T) {
 	coverModeEnv(t, "kitty")
 	fp := newFakePlayer()
@@ -1588,17 +1590,21 @@ func TestHomeCoverKittyMode(t *testing.T) {
 	if cache == "" {
 		t.Fatal("kitty 模式 setCover 后 coverRenderCache 应为非空")
 	}
-	if !strings.Contains(cache, "\x1b_Ga=t") {
-		t.Error("kitty 序列应含传输控制 a=t")
-	}
-	if !strings.Contains(cache, "\x1b_Ga=p,i=") {
-		t.Error("kitty 序列应含放置命令 a=p")
+	if strings.Contains(cache, "\x1b_G") {
+		t.Error("占位符网格不得含 APC（a=t/a=p 重发会删除终端图像及其 placement）")
 	}
 	if !strings.Contains(cache, "\U0010EEEE") {
 		t.Error("kitty 序列应含 U+10EEEE 占位符")
 	}
 	if got := len(strings.Split(cache, "\n")); got != coverH {
 		t.Errorf("kitty 序列行数 = %d, want %d（恒 17 行 in-flow 契约）", got, coverH)
+	}
+	payload := m.home.kittyPayload
+	if !strings.Contains(payload, "\x1b_Ga=t") {
+		t.Error("传输载荷应含传输控制 a=t")
+	}
+	if !strings.Contains(payload, "\x1b_Ga=p,i=") {
+		t.Error("传输载荷应含放置命令 a=p")
 	}
 	// 布局完整：view 在窗口尺寸下仍恒 height 行
 	m.home = m.home.setSize(120, 40)
@@ -1607,55 +1613,85 @@ func TestHomeCoverKittyMode(t *testing.T) {
 	}
 }
 
-// TestHomeCoverSixelMode 回归：sixel 模式 — 布局只放半块色块（零协议字节），
-// 全帧 DCS 由确保Sixel 外带写出到 overlayOut（屏幕绝对坐标），换歌/回退发清除。
-func TestHomeCoverSixelMode(t *testing.T) {
-	coverModeEnv(t, "sixel")
-	var out bytes.Buffer
-	old := overlayOut
-	overlayOut = &out
-	defer func() { overlayOut = old }()
-
-	fp := newFakePlayer()
-	m := newTestModel(t, fp, &fakeSearchAdapter{}, nil)
-	m, cmd := m.startPlay(testTrack("t1"))
-	_ = execCmds(cmd)
-
+func TestHomeCoverKittyPersist(t *testing.T) {
+	coverModeEnv(t, "kitty")
+	m := newTestModel(t, newFakePlayer(), &fakeSearchAdapter{}, nil)
+	m, _ = m.startPlay(testTrack("t1"))
+	ly, err := lyrics.ParseLRC([]byte("[00:10.00]第一行\n[00:20.00]第二行\n[00:30.00]第三行\n[00:40.00]第四行\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ = update(m, lyricsResultMsg{trackID: "t1", lyrics: ly})
+	m, _ = update(m, playerEventMsg{ev: player.ProgressEvent{Position: 12}})
 	pngPath := filepath.Join(t.TempDir(), "cover.png")
 	writeTestPNG(t, pngPath)
 	m, _ = update(m, coverResultMsg{trackID: "t1", path: pngPath})
+	m, _ = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
 
-	// 布局缓存 = 半块色块，不含 DCS 协议字节
-	if !strings.Contains(m.home.coverRenderCache, "\x1bPq") {
-		t.Log("布局缓存为半块色块（无 DCS 内联）")
+	var output bytes.Buffer
+	renderer := uv.NewTerminalRenderer(&output, []string{"TERM=xterm-kitty"})
+	renderer.SetColorProfile(colorprofile.TrueColor)
+	renderer.SetScrollOptim(true)
+	renderer.EnterAltScreen()
+	flush := func(view tea.View) string {
+		t.Helper()
+		buf := uv.NewScreenBuffer(120, 40)
+		uv.NewStyledString(view.Content).Draw(buf, buf.Bounds())
+		renderer.Render(buf.RenderBuffer)
+		if err := renderer.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		result := output.String()
+		output.Reset()
+		return result
 	}
-	if m.home.sixelPayload == "" || !strings.Contains(m.home.sixelPayload, "\x1bPq") {
-		t.Fatal("sixelPayload 应含全帧 DCS 载荷")
+	assertUploadBeforeGrid := func(result, payload string) {
+		t.Helper()
+		upload, grid := strings.Index(result, payload), strings.Index(result, "\U0010EEEE")
+		if payload == "" || upload < 0 || grid < upload+len(payload) || strings.Count(result, payload) != 1 {
+			t.Fatalf("应在占位符之前上传封面一次，上传位置 %d，占位符位置 %d", upload, grid)
+		}
 	}
-	// view() 触发外带写出：CUP 定位 + DCS
-	m.home = m.home.setSize(120, 40)
-	_ = m.home.view()
-	got := out.String()
-	if !strings.Contains(got, "\x1b[s") || !strings.Contains(got, "\x1b[u") {
-		t.Errorf("覆盖层应含光标保存/恢复: %q", got)
+
+	// Simulate Bubble Tea replacing the first pending view with a scroll update before flush.
+	first := m.View()
+	m, _ = update(m, tea.MouseWheelMsg{X: coverW + 5, Y: 8, Button: tea.MouseWheelDown})
+	scrolled := m.View()
+	if first.Content == scrolled.Content {
+		t.Fatal("滚动应改变视图")
 	}
-	if !strings.Contains(got, "\x1b[") || !strings.Contains(got, "H") {
-		t.Errorf("覆盖层应含 CUP 定位: %q", got)
+	assertUploadBeforeGrid(flush(scrolled), m.home.kittyPayload)
+	m, _ = update(m, playerEventMsg{ev: player.ProgressEvent{Position: 22}})
+	if result := flush(m.View()); strings.Contains(result, "\x1b_G") || !strings.Contains(result, "第二行") {
+		t.Fatal("歌词应正常更新，且增量帧不应重传 Kitty 封面")
 	}
-	if !strings.Contains(got, "\x1bPq") {
-		t.Errorf("覆盖层应含 DCS: %q", got)
+
+	m, _ = update(m, tea.WindowSizeMsg{Width: 120, Height: 26})
+	if result := flush(m.View()); strings.Contains(result, "\x1b_G") || strings.Contains(result, "\U0010EEEE") {
+		t.Fatal("封面隐藏时不应写出 Kitty 图像")
 	}
-	// token 稳定：再次 view 不重复写出（幂等）
-	out.Reset()
-	_ = m.home.view()
-	if out.Len() != 0 {
-		t.Errorf("token 未变时不应重复写出, got %q", out.String())
+	m, _ = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	renderer.Erase()
+	assertUploadBeforeGrid(flush(m.View()), m.home.kittyPayload)
+	previous := m.home.kittyPayload
+	m, _ = m.startPlay(testTrack("t2"))
+	m, _ = update(m, coverResultMsg{trackID: "t2", path: pngPath})
+	if m.home.kittyPayload == previous {
+		t.Fatal("新曲目应使用新的图像 ID")
+	}
+	assertUploadBeforeGrid(flush(m.View()), m.home.kittyPayload)
+}
+
+// TestHomeCoverHalfMode 验证半块字符马赛克和旧配置的回退。
+func TestHomeCoverHalfMode(t *testing.T) {
+	for _, mode := range []string{"halfblocks", "sixel"} {
+		t.Run(mode, func(t *testing.T) { testHomeCoverHalfMode(t, mode) })
 	}
 }
 
-// TestHomeCoverHalfMode 回归：默认（非交互）走半块渲染，缓存零协议字节。
-func TestHomeCoverHalfMode(t *testing.T) {
-	coverModeEnv(t, "halfblocks")
+func testHomeCoverHalfMode(t *testing.T, mode string) {
+	t.Helper()
+	coverModeEnv(t, mode)
 	fp := newFakePlayer()
 	m := newTestModel(t, fp, &fakeSearchAdapter{}, nil)
 	m, cmd := m.startPlay(testTrack("t1"))
@@ -1675,53 +1711,9 @@ func TestHomeCoverHalfMode(t *testing.T) {
 	if got := len(strings.Split(cache, "\n")); got != coverH {
 		t.Errorf("halfblocks 行数 = %d, want %d", got, coverH)
 	}
-}
-
-
-// TestHomeCoverKittyPersist 回归：kitty 网格驻留擦除——中间区重建后封面末行注入
-// 零宽前景色 token（变化字节强制差量重发 a=p 所在行，图片在擦除行后恢复）。
-func TestHomeCoverKittyPersist(t *testing.T) {
-	coverModeEnv(t, "kitty")
-	fp := newFakePlayer()
-	m := newTestModel(t, fp, &fakeSearchAdapter{}, nil)
-	m, cmd := m.startPlay(testTrack("t1"))
-	_ = execCmds(cmd)
-	pngPath := filepath.Join(t.TempDir(), "cover.png")
-	writeTestPNG(t, pngPath)
-	m, _ = update(m, coverResultMsg{trackID: "t1", path: pngPath})
-	m.home = m.home.setSize(120, 40)
-
-	build1 := m.home.coverView()
-	lines1 := strings.Split(build1, "\n")
-	if len(lines1) != coverH {
-		t.Fatalf("coverView 行数 = %d, want %d", len(lines1), coverH)
+	if m.home.kittyPayload != "" || !strings.Contains(cache, "\x1b[48;5;") {
+		t.Error("马赛克应只使用字符格颜色")
 	}
-	// 重建（setCover/setSize 触发）后：末行应含注入的零宽 token 且仍带 a=p
-	if !strings.Contains(build1, "\x1b[38;5;") {
-		t.Error("重建后 coverView 末行应含零宽前景色 token")
-	}
-	if !strings.Contains(build1, "\x1b_Ga=p") {
-		t.Error("末行仍应携带 a=p 放置命令")
-	}
-	// 每行可见宽仍为 30（token 零宽，不破坏 in-flow 契约）
-	for i, ln := range lines1 {
-		if w := ansi.StringWidth(ln); w != coverW {
-			t.Errorf("行 %d 可见宽 = %d, want %d", i, w, coverW)
-		}
-	}
-	// 连续重建 → 末行 token 变化（字节不同 → 帧差量重发）
-	mk1 := lastLine(build1)
-	m.home = m.home.rebuildMiddleCache()
-	build2 := m.home.coverView()
-	mk2 := lastLine(build2)
-	if mk1 == mk2 {
-		t.Errorf("重建后末行应变化（token 随计数递增）:\n%q", mk1)
-	}
-}
-
-func lastLine(s string) string {
-	lines := strings.Split(s, "\n")
-	return lines[len(lines)-1]
 }
 
 // TestHomeLyricsMixedPrecisionCentered 混合精度 LRC（02:25.40 与 02:29.058 共存）

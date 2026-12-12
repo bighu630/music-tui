@@ -61,10 +61,38 @@ func (s *StyledString) Draw(buf Screen, area Rectangle) {
 		}
 	}
 	str := s.Text
+	if frame, ok := buf.(interface{ setKittyGraphics(string) }); ok && area == buf.Bounds() {
+		// A leading, graphics-only line prefix carries the image outside the cell diff.
+		// Keep its newline so the first blank row still occupies the same screen space.
+		payload, rest := splitKittyGraphics(str)
+		frame.setKittyGraphics(payload)
+		str = rest
+	}
 	// We need to normalize newlines "\n" to "\r\n" to emulate a raw terminal
 	// output.
 	str = strings.ReplaceAll(str, "\r\n", "\n")
 	printString(buf, buf.WidthMethod(), area.Min.X, area.Min.Y, area, str, !s.Wrap, s.Tail)
+}
+
+// splitKittyGraphics recognizes the upload and virtual placement prefix on a full frame.
+func splitKittyGraphics(str string) (payload, text string) {
+	const apc, end = "\x1b_G", "\x1b\\"
+	if !strings.HasPrefix(str, apc+"a=t,") {
+		return "", str
+	}
+	text = str
+	for strings.HasPrefix(text, apc) {
+		i := strings.Index(text, end)
+		if i < 0 {
+			return "", str
+		}
+		placement := strings.HasPrefix(text, apc+"a=p,")
+		text = text[i+len(end):]
+		if placement && strings.HasPrefix(text, "\n") {
+			return str[:len(str)-len(text)], text
+		}
+	}
+	return "", str
 }
 
 // Height returns the number of lines in the styled string. This is the number

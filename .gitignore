@@ -4,3 +4,10 @@
 .worktrees/
 /AGENTS.md
 /scripts/release.sh
+
+# vendored 上游大体积素材不入库（瘦身 clone 体积，见 git 历史清理）
+third_party/go-termimg/testdata/dancing_*.png
+third_party/go-termimg/testdata/image.png
+third_party/go-termimg/docs/
+*.mp4
+/media/

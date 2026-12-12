@@ -12,8 +12,7 @@ import (
 // readResponse unix 实现：临时 raw 模式（canonical 行缓冲读不到无换行的转义应答）
 // + select(2) 超时（SetReadDeadline 在 raw 模式 fd 上失效，实测永久阻塞——见
 // third_party/go-termimg/pkg/csi 同款修复）。**持续读取直到 timeout 到期或连续
-// 无新数据**：多个查询（DA1/kitty/16t）的应答分多条到达，只读一次会漏掉后续
-// 应答（16t 的 cell 尺寸应答晚于 DA1 到达）。读完后恢复原终端模式。
+// 无新数据**：Kitty 与 CSI 16t 的应答可能分多次到达。读完后恢复原终端模式。
 func readResponse(timeout time.Duration) []byte {
 	fd := int(os.Stdin.Fd())
 	old, err := unix.IoctlGetTermios(fd, tioGet)

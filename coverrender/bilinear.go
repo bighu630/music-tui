@@ -78,32 +78,3 @@ func bilinearScale(img image.Image, dstW, dstH int) *image.RGBA {
 	}
 	return out
 }
-
-// compositeFrame 把源图等比例缩放后合成到 w×h 全帧画布（背景深色 RGB{16,16,16}）：
-// ScaleFit 保持比例、居中，框内超出图像处的留边即等比例 letterbox（不裁切、不超出）。
-// 供 sixel 使用：整块画布输出天然占满全帧，避免逐格透明背景兼容问题。
-func compositeFrame(img image.Image, w, h int) *image.RGBA {
-	b := img.Bounds()
-	srcW, srcH := b.Dx(), b.Dy()
-	canvas := solidImage(w, h, color.RGBA{16, 16, 16, 255})
-	if srcW <= 0 || srcH <= 0 {
-		return canvas
-	}
-	dw, dh := ScaleFit(srcW, srcH, w, h)
-	if dw < 1 {
-		dw = 1
-	}
-	if dh < 1 {
-		dh = 1
-	}
-	scaled := bilinearScale(img, dw, dh)
-	ox, oy := CenterIn(dw, dh, w, h)
-	if ox < 0 {
-		ox = 0
-	}
-	if oy < 0 {
-		oy = 0
-	}
-	draw.Draw(canvas, image.Rect(ox, oy, ox+dw, oy+dh), scaled, image.Point{}, draw.Src)
-	return canvas
-}

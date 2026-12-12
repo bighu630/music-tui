@@ -645,7 +645,12 @@ func TrimSpace(s string) string {
 // parts of the screen that have changed.
 type RenderBuffer struct {
 	*Buffer
-	Touched []*LineData
+	Touched       []*LineData
+	kittyGraphics string // image upload and placement for this frame
+}
+
+func (b *RenderBuffer) setKittyGraphics(payload string) {
+	b.kittyGraphics = payload
 }
 
 // NewRenderBuffer creates a new [RenderBuffer] with the given width and height.
@@ -798,6 +803,7 @@ func (b *RenderBuffer) DeleteCellArea(x, y, n int, c *Cell, area Rectangle) {
 
 // Clear clears the buffer with space cells and marks all lines as touched.
 func (b *RenderBuffer) Clear() {
+	b.kittyGraphics = ""
 	b.Buffer.Clear()
 	w := b.Width()
 	for y := range b.Lines {

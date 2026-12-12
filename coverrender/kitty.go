@@ -25,10 +25,13 @@ import (
 //  1. 几何：scaleFit(src, box=width×height cell)（比值运算，单位无关）→ 图像
 //     占 imgC×imgR 个格，offset 居中；目标像素 = imgC*cellW × imgR*cellH。
 //  2. 传输：源图双线性缩放到目标像素 → PNG 编码 → zlib 压缩（协议要求提供
-//     S=<PNG 字节数>）→ base64 分块（每块 ≤4096 字节）发送（a=T 虚拟传输 U=1）。
-//  3. 占位符网格：w 行×h 列，子矩形内输出 U+10EEEE 占位符（前景色编码 ID 低 24 位、
+//     S=<PNG 字节数>）→ base64 分块（每块 ≤4096 字节）发送（a=t）。
+//  3. 放置：a=p 重声明虚拟放置（U=1,c,r,q=2），终端把占位符替换为图像。
+//  4. 占位符网格：w 行×h 列，子矩形内输出 U+10EEEE 占位符（前景色编码 ID 低 24 位、
 //     变音符编码行/列/ID 高位），其余格为空格。
-//  4. 放置：a=p 重声明虚拟放置（U=1,c,r,q=2），终端把占位符替换为图像。
+//
+// 步骤 2、3 合成 payload，步骤 4 为可重复渲染的 grid。TUI 由终端渲染器
+// 在绘制网格前写出 payload，并在同一封面的增量绘制中去重。
 //
 // 图像 ID 由包级原子计数器生成，避免同会话冲突。
 
@@ -137,7 +140,17 @@ func placeholderCell(id uint32, row, col int) string {
 }
 
 // Kitty 生成可内联于布局的整段 kitty 图形序列（w 行×h 列 in-flow 契约）。
+// 等价于 KittyImage 的 payload+grid 拼接；仅用于一次性直写终端（不经帧差量
+// 渲染器）。集成层（TUI）必须用 KittyImage 分离两段，原因见下。
 func Kitty(img image.Image, width, height, cellW, cellH int) string {
+	payload, grid := KittyImage(img, width, height, cellW, cellH)
+	return payload + grid
+}
+
+// KittyImage 返回图像上传和虚拟放置命令，以及用 SGR 前景色编码图像 ID 的占位符网格。
+// 上传同一图像 ID 会删除现有放置，因此终端渲染器只在封面变化或全屏清除后上传，
+// 并在同一帧绘制占位符。
+func KittyImage(img image.Image, width, height, cellW, cellH int) (payload, grid string) {
 	// 归一化输入
 	b := img.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
@@ -212,28 +225,28 @@ func Kitty(img image.Image, width, height, cellW, cellH int) string {
 	_, _ = zw.Write(pngBuf.Bytes())
 	_ = zw.Close()
 
-	var sb strings.Builder
+	var pw strings.Builder
 	firstCtrl := fmt.Sprintf("a=t,f=100,o=z,S=%d,s=%d,v=%d,U=1,i=%d,q=2",
 		pngBuf.Len(), pxW, pxH, id)
-	writeKittyChunks(&sb, firstCtrl, zBuf.Bytes())
+	writeKittyChunks(&pw, firstCtrl, zBuf.Bytes())
+	// 虚拟放置：重声明 U=1,c,r（图像尺寸基准）。与传输同段一次性写出。
+	pw.WriteString(fmt.Sprintf("\x1b_Ga=p,i=%d,U=1,c=%d,r=%d,q=2\x1b\\", id, imgC, imgR))
 
 	// 3. 占位符网格（恒 height 行 × width 格）
+	var gb strings.Builder
 	for r := 0; r < height; r++ {
 		for c := 0; c < width; c++ {
 			if r >= offsetY && r < offsetY+imgR && c >= offsetX && c < offsetX+imgC {
-				sb.WriteString(placeholderCell(id, r-offsetY, c-offsetX))
+				gb.WriteString(placeholderCell(id, r-offsetY, c-offsetX))
 			} else {
-				sb.WriteByte(' ')
+				gb.WriteByte(' ')
 			}
 		}
 		if r < height-1 {
-			sb.WriteByte('\n')
+			gb.WriteByte('\n')
 		}
 	}
-
-	// 4. 放置：重声明虚拟放置（U=1），占位符按颜色 ID 与其关联
-	sb.WriteString(fmt.Sprintf("\x1b_Ga=p,i=%d,U=1,c=%d,r=%d,q=2\x1b\\", id, imgC, imgR))
-	return sb.String()
+	return pw.String(), gb.String()
 }
 
 // writeKittyChunks 按协议 chunking 规则写入 base64 分块：
