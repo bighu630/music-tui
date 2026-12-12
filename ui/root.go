@@ -1729,6 +1729,18 @@ func (m Model) handleStall(cmds []tea.Cmd) (tea.Model, tea.Cmd) {
 		logger.Info("播放无进展但缓存兜底/恢复进行中，跳过重启: %s", m.state.Track.Title)
 		return m, tea.Batch(cmds...)
 	}
+	// The network stream can stall after file-loaded while the background download succeeds.
+	// Try the completed local file before spending restart budget or declaring the track hopeless.
+	if !m.playingFromCache && m.state.Track.Source != model.SourceLocal {
+		if path, ok := m.cache.Lookup(m.state.Track.ID); ok {
+			track := *m.state.Track
+			logger.Warn("播放无进展，改用缓存文件: %s - %s (id=%s) 文件=%s", track.Title, track.Artist, track.ID, path)
+			delete(m.stallHopeless, track.ID)
+			m2, cmd := m.beginPlay(track)
+			m2, toastCmd := m2.showToast("播放无进展，已改用缓存文件播放", toastSuccess)
+			return m2, tea.Batch(append(cmds, cmd, toastCmd)...)
+		}
+	}
 	// 本曲已被判过“重启无效”（预算耗尽）且未再真实推进：不再重启（徒劳），直接
 	// 跳过/停止（放弃对该曲的一切重试）——否则队列回绕/RepeatAll 时每轮对同一首
 	// 永远卡住的曲重启一次（健康曲的 TrackStarted 会重置 stallRestarts 计数，令
@@ -1805,7 +1817,10 @@ func (m Model) exhaustedOrSkip(hint string, cmds []tea.Cmd) (tea.Model, tea.Cmd)
 		// 避免无限交替重播/无限跳过循环（回归：TestLoadFailAllTracksFailStopsLoop
 		// 与 TestStallRestartTwoHopelessWrapsStop——后者若不含 stallHopeless 守卫，
 		// 两首永久卡住曲会在回绕队列里无限互相跳过，永不收敛，审查 P2-2）。
-		logger.Warn("重试耗尽，跳过失败曲目继续连播: %s - %s (id=%s)", skip.Title, skip.Artist, skip.ID)
+		if failed := m.state.Track; failed != nil {
+			logger.Warn("重试耗尽，跳过失败曲目: %s - %s (id=%s)，继续播放: %s - %s (id=%s)",
+				failed.Title, failed.Artist, failed.ID, skip.Title, skip.Artist, skip.ID)
+		}
 		m2, cmd := m.skipFailedTrack(*skip, hint)
 		// 跳过 = 播放状态变更（新当前曲）：立即重算预加载目标，不必等下次
 		// TrackStarted——否则目标仍指向刚跳到的当前曲，预载会与 mpv 取流并发
