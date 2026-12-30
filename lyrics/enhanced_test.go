@@ -1074,3 +1074,139 @@ func TestEnhancedCNExactBoundaryAccepted(t *testing.T) {
 		}
 	}
 }
+
+// TestEnhancedRefreshBypassesCaches 强制刷新必须绕过 AI 结果缓存与歌词缓存：
+// 首次获取后普通重取零请求；Refresh 重新调用 AI 并重新严格重查 lrclib。
+func TestEnhancedRefreshBypassesCaches(t *testing.T) {
+	var lrclibGets int32
+	c, aiCalls, _ := newEnhancedTestEnv(t, lrclibAIMatch(&lrclibGets), aiOK)
+	track := model.Track{Title: "测试标题", Artist: "测试频道", Duration: 269}
+
+	if _, err := c.Fetch(context.Background(), track); err != nil {
+		t.Fatalf("首次 Fetch: %v", err)
+	}
+	if got := atomic.LoadInt32(aiCalls); got != 1 {
+		t.Fatalf("首次 Fetch 后 AI 调用 = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&lrclibGets); got != 1 {
+		t.Fatalf("首次 Fetch 后 lrclib 严格查询 = %d, want 1", got)
+	}
+
+	// 普通重取：AI 结果缓存 + LRC 缓存双命中，零网络请求。
+	if _, err := c.Fetch(context.Background(), track); err != nil {
+		t.Fatalf("二次 Fetch: %v", err)
+	}
+	if got := atomic.LoadInt32(aiCalls); got != 1 {
+		t.Errorf("二次 Fetch 不应再调 AI，AI 调用 = %d", got)
+	}
+	if got := atomic.LoadInt32(&lrclibGets); got != 1 {
+		t.Errorf("二次 Fetch 不应再查 lrclib，查询 = %d", got)
+	}
+
+	// 强制刷新：AI 缓存与歌词缓存都已清除，必须重新识别并重新查询。
+	res, err := c.Refresh(context.Background(), track)
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if res.Lyrics == nil || res.Title != aiHitSong.TrackName || res.Artist != aiHitSong.ArtistName {
+		t.Errorf("Refresh 结果 = %+v, want 标题/歌手/歌词", res)
+	}
+	if got := atomic.LoadInt32(aiCalls); got != 2 {
+		t.Errorf("Refresh 后 AI 调用 = %d, want 2", got)
+	}
+	if got := atomic.LoadInt32(&lrclibGets); got != 2 {
+		t.Errorf("Refresh 后 lrclib 严格查询 = %d, want 2", got)
+	}
+}
+
+// TestEnhancedFetchManualBypassesAI 手动获取不走 AI；命中同步歌词后写入手动
+// 键的 LRC 缓存与 AI 映射，后续普通 Fetch 直接复用手动结果、零 AI/零网络。
+func TestEnhancedFetchManualBypassesAI(t *testing.T) {
+	manualSong := lrclibSong{
+		TrackName: "手动歌名", ArtistName: "手动歌手", Duration: 200,
+		SyncedLyrics: "[00:01.00]手动歌词",
+	}
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/get" {
+			q := r.URL.Query()
+			if q.Get("track_name") == "手动歌名" && q.Get("artist_name") == "手动歌手" {
+				_ = json.NewEncoder(w).Encode(manualSong)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]lrclibSong{})
+	}
+	c, aiCalls, lrclibCalls := newEnhancedTestEnv(t, handler, aiOK)
+	track := model.Track{Title: "YouTube 原标题", Artist: "频道", Duration: 200}
+
+	res, err := c.FetchManual(context.Background(), track, "手动歌名", "手动歌手")
+	if err != nil {
+		t.Fatalf("FetchManual: %v", err)
+	}
+	if res.Lyrics == nil || len(res.Lyrics.Lines) != 1 || res.Lyrics.Lines[0].Text != "手动歌词" {
+		t.Errorf("FetchManual 歌词 = %+v", res.Lyrics)
+	}
+	if res.Title != "手动歌名" || res.Artist != "手动歌手" {
+		t.Errorf("FetchManual 标题/歌手 = %q/%q, want 手动值", res.Title, res.Artist)
+	}
+	if got := atomic.LoadInt32(aiCalls); got != 0 {
+		t.Errorf("FetchManual 不应调用 AI，AI 调用 = %d", got)
+	}
+
+	// 后续普通 Fetch：AI 缓存映射到手动值 + LRC 缓存命中 → 不调用 AI/不联网。
+	before := atomic.LoadInt32(lrclibCalls)
+	res2, err := c.Fetch(context.Background(), track)
+	if err != nil {
+		t.Fatalf("手动后二次 Fetch: %v", err)
+	}
+	if res2.Title != "手动歌名" || res2.Artist != "手动歌手" {
+		t.Errorf("二次 Fetch 标题/歌手 = %q/%q, want 手动值", res2.Title, res2.Artist)
+	}
+	if got := atomic.LoadInt32(aiCalls); got != 0 {
+		t.Errorf("二次 Fetch 不应调用 AI，AI 调用 = %d", got)
+	}
+	if got := atomic.LoadInt32(lrclibCalls); got != before {
+		t.Errorf("二次 Fetch 不应联网，lrclib 调用 = %d, want %d", got, before)
+	}
+}
+
+// TestEnhancedDeleteCacheRemovesCaches 删除缓存后 AI 结果与 LRC 文件均消失，
+// 再次 Fetch 必须重新识别与查询。
+func TestEnhancedDeleteCacheRemovesCaches(t *testing.T) {
+	var lrclibGets int32
+	c, aiCalls, _ := newEnhancedTestEnv(t, lrclibAIMatch(&lrclibGets), aiOK)
+	track := model.Track{Title: "测试标题", Artist: "测试频道", Duration: 269}
+
+	if _, err := c.Fetch(context.Background(), track); err != nil {
+		t.Fatalf("首次 Fetch: %v", err)
+	}
+	key := aiCacheKey(track.Title, track.Artist)
+	if _, ok := c.aiCache.Get(key); !ok {
+		t.Fatal("前置: AI 结果缓存应存在")
+	}
+	if _, ok := c.lrcCache.Get(aiHitSong.TrackName, aiHitSong.ArtistName); !ok {
+		t.Fatal("前置: 歌词缓存应存在")
+	}
+
+	if err := c.DeleteCache(track, aiHitSong.TrackName, aiHitSong.ArtistName); err != nil {
+		t.Fatalf("DeleteCache: %v", err)
+	}
+	if _, ok := c.aiCache.Get(key); ok {
+		t.Error("AI 结果缓存未删除")
+	}
+	if _, ok := c.lrcCache.Get(aiHitSong.TrackName, aiHitSong.ArtistName); ok {
+		t.Error("歌词缓存未删除")
+	}
+
+	if _, err := c.Fetch(context.Background(), track); err != nil {
+		t.Fatalf("删除后 Fetch: %v", err)
+	}
+	if got := atomic.LoadInt32(aiCalls); got != 2 {
+		t.Errorf("删除后 Fetch 应重新调用 AI，调用 = %d, want 2", got)
+	}
+	if got := atomic.LoadInt32(&lrclibGets); got != 2 {
+		t.Errorf("删除后 Fetch 应重新严格查询，查询 = %d, want 2", got)
+	}
+}

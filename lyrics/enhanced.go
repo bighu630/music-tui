@@ -97,19 +97,109 @@ var aiIdentifyBudget = 25 * time.Second
 // AI 识别成功时 FetchResult.Title/Artist 携带清洗后歌名/歌手（展示层
 // 覆盖原始标题），Source 标 ai；纯确定性兜底（2 步）不携带。
 func (e *EnhancedClient) Fetch(ctx context.Context, track model.Track) (FetchResult, error) {
+	return e.fetch(ctx, track, false)
+}
+
+// Refresh 实现 Refresher：强制从 AI 分析 title 开始重新获取歌词——先清除
+// 该曲目的 AI 结果缓存（含负缓存）与旧歌词缓存，再以忽略缓存的方式走完
+// 完整流程（AI 重新识别 → 严格重查/中文源 → 确定性兜底 → 纯文本兜底），
+// 成功结果重新写回缓存。无 AI 配置时等价于确定性重新获取。
+func (e *EnhancedClient) Refresh(ctx context.Context, track model.Track) (FetchResult, error) {
+	if e.ai == nil {
+		return e.inner.Fetch(ctx, track)
+	}
+	key := aiCacheKey(track.Title, track.Artist)
+	if old, ok := e.aiCache.Get(key); ok {
+		_ = e.lrcCache.Delete(old.Title, old.Artist)
+	}
+	// 原始标题键的歌词缓存也一并清理，避免旧缓存残留（如手动/历史遗留）。
+	_ = e.lrcCache.Delete(track.Title, track.Artist)
+	if err := e.aiCache.Delete(key); err != nil {
+		logger.Warn("清除 AI 歌词缓存失败（继续重新识别）: %v", err)
+	}
+	return e.fetch(ctx, track, true)
+}
+
+// FetchManual 实现 ManualFetcher：按用户输入的歌名/歌手走确定性多源链，
+// 不调用 AI。先弃用该曲目旧的 AI 映射与旧歌词缓存（避免旧错配再次出现）；
+// 命中歌词后把「原始标题 → 手动歌名/歌手」写入 AI 结果缓存（同步歌词同时
+// 写入 LRC 缓存）——下次同曲直接复用手动结果，不再调用 AI。返回值
+// Title/Artist 为手动输入值（展示覆盖）。
+func (e *EnhancedClient) FetchManual(ctx context.Context, track model.Track, title, artist string) (FetchResult, error) {
+	key := aiCacheKey(track.Title, track.Artist)
+	if old, ok := e.aiCache.Get(key); ok {
+		_ = e.lrcCache.Delete(old.Title, old.Artist)
+	}
+	_ = e.lrcCache.Delete(track.Title, track.Artist)
+	if derr := e.aiCache.Delete(key); derr != nil {
+		logger.Warn("清除旧 AI 歌词缓存失败（手动歌词）: %v", derr)
+	}
+
+	q := track
+	q.Title, q.Artist = title, artist
+	res, err := e.inner.Fetch(ctx, q)
+	if err != nil {
+		return FetchResult{Title: title, Artist: artist}, err
+	}
+	if res.Lyrics != nil && !res.Lyrics.Plain {
+		e.lrcCache.Put(title, artist, res.Lyrics)
+	}
+	if res.Lyrics != nil {
+		if serr := e.aiCache.Set(key, AIResult{IsSong: true, Title: title, Artist: artist}); serr != nil {
+			logger.Warn("写入 AI 歌词缓存失败（手动歌词）: %v", serr)
+		}
+	}
+	return FetchResult{Lyrics: res.Lyrics, Title: title, Artist: artist}, nil
+}
+
+// DeleteCache 实现 CacheDeleter：删除该曲目的 AI 结果缓存、旧 AI 映射对应的
+// LRC 文件，以及当前展示键与原始标题键对应的 LRC 文件。尽力删除并返回首个
+// 错误（缓存清理失败不影响 UI 清空展示）。
+func (e *EnhancedClient) DeleteCache(track model.Track, title, artist string) error {
+	var firstErr error
+	key := aiCacheKey(track.Title, track.Artist)
+	if old, ok := e.aiCache.Get(key); ok {
+		if err := e.lrcCache.Delete(old.Title, old.Artist); err != nil {
+			firstErr = err
+		}
+	}
+	if err := e.aiCache.Delete(key); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	for _, k := range [][2]string{{title, artist}, {track.Title, track.Artist}} {
+		if err := e.lrcCache.Delete(k[0], k[1]); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// fetch 是 Fetch/Refresh 共用的完整流程；force=true 表示强制刷新：
+// 忽略 AI 结果缓存与歌词缓存（AI 成功后覆盖写回 AI 缓存，歌词结果重新落盘）。
+func (e *EnhancedClient) fetch(ctx context.Context, track model.Track, force bool) (FetchResult, error) {
 	if e.ai == nil {
 		logger.Debug("歌词: AI 未配置，走确定性匹配: %s - %s", track.Title, track.Artist)
 		return e.inner.Fetch(ctx, track)
 	}
 	aiCtx, cancel := context.WithTimeout(ctx, aiIdentifyBudget)
 	defer cancel()
-	res, ok := e.identify(aiCtx, track)
+	var res AIResult
+	var ok bool
+	if force {
+		res, ok = e.identifyFresh(aiCtx, track)
+	} else {
+		res, ok = e.identify(aiCtx, track)
+	}
 	if !ok || !res.IsSong || strings.TrimSpace(res.Title) == "" {
 		// AI 失败/非歌曲/空标题：确定性匹配兜底（与无 AI 行为一致）
 		logger.Debug("歌词: AI 未命中(%v/%v)，确定性兜底: %s - %s", ok, res.IsSong, track.Title, track.Artist)
 		return e.inner.Fetch(ctx, track)
 	}
-	if cached, ok := e.lrcCache.Get(res.Title, res.Artist); ok {
+	if force {
+		// 强制刷新：目标键旧歌词缓存作废（即便 AI 缓存里原本没有映射），
+		// 后续严格重查/兜底结果命中后重新写入。
+		_ = e.lrcCache.Delete(res.Title, res.Artist)
+	} else if cached, ok := e.lrcCache.Get(res.Title, res.Artist); ok {
 		logger.Debug("歌词: AI 结果缓存命中: %s / %s", res.Title, res.Artist)
 		cached.Source = LyricsSourceAI
 		return FetchResult{Lyrics: cached, Title: res.Title, Artist: res.Artist}, nil
@@ -146,6 +236,20 @@ func (e *EnhancedClient) Fetch(ctx context.Context, track model.Track) (FetchRes
 		}
 	}
 	return FetchResult{}, ErrNotFound
+}
+
+// identifyFresh 强制重新调用 AI（不读/不等缓存），成功即覆盖写回结果缓存。
+func (e *EnhancedClient) identifyFresh(ctx context.Context, track model.Track) (AIResult, bool) {
+	r, err := e.ai.Identify(ctx, track.Title, track.Artist)
+	if err != nil {
+		logger.Warn("AI 歌词识别失败（降级确定性结果）: %v", err)
+		return AIResult{}, false
+	}
+	logger.Debug("AI 识别完成(强制刷新): %q → %q / %q (is_song=%v)", track.Title, r.Title, r.Artist, r.IsSong)
+	if serr := e.aiCache.Set(aiCacheKey(track.Title, track.Artist), r); serr != nil {
+		logger.Warn("写入 AI 歌词缓存失败（强制刷新）: %v", serr)
+	}
+	return r, true
 }
 
 // identify 识别标题（AI 结果缓存优先，single-flight 合并并发重复识别）；

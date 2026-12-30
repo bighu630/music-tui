@@ -27,6 +27,26 @@ type Fetcher interface {
 	Fetch(ctx context.Context, track model.Track) (FetchResult, error)
 }
 
+// Refresher 是可选能力接口：强制重新获取当前曲目的歌词。EnhancedClient
+// 会清除该曲目的 AI 结果缓存与歌词缓存，从 AI 分析 title 开始重新走完整
+// 流程；没有本地缓存的实现直接重新查询。UI 用类型断言探测（不扩展 Fetcher）。
+type Refresher interface {
+	Refresh(ctx context.Context, track model.Track) (FetchResult, error)
+}
+
+// ManualFetcher 是可选能力接口：按用户手动输入的歌名/歌手获取歌词（跳过
+// AI 识别）。未实现该接口的 Fetcher 由 UI 退化为用输入值直接调用 Fetch。
+type ManualFetcher interface {
+	FetchManual(ctx context.Context, track model.Track, title, artist string) (FetchResult, error)
+}
+
+// CacheDeleter 是可选能力接口：删除歌曲的本地歌词缓存（AI 结果缓存与
+// LRC 文件）。title/artist 为当前展示使用的歌词键（AI/手动清洗结果）；
+// track 提供原始曲目标题/歌手对应的 AI 缓存键。
+type CacheDeleter interface {
+	DeleteCache(track model.Track, title, artist string) error
+}
+
 // FetchResult 是歌词获取结果。Lyrics 为命中的歌词（nil + ErrNotFound =
 // 无歌词）；Title/Artist 为 AI 识别出的清洗后歌名/歌手——展示层用它
 // 覆盖原始 YouTube 标题（空 = 无 AI 信息，保持原始显示）。

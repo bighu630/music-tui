@@ -363,6 +363,32 @@ func (m homeModel) resetForTrack(track *model.Track) homeModel {
 	return m
 }
 
+// clearLyrics 清空当前歌词展示（删除歌词缓存时使用）：保留曲目与封面信息，
+// 歌词区回到"暂无歌词"。
+func (m homeModel) clearLyrics() homeModel {
+	m.lyrics = nil
+	m.lyricsState = lyricsNone
+	m.currentLine = -1
+	m.lyricSwitchAt = time.Time{}
+	m.lastPosition = 0
+	m.lyricView.SetContent("")
+	m.lyricOffset = 0
+	return m.rebuildMiddleCache()
+}
+
+// setLyricsLoading 进入歌词加载态（手动指定/强制刷新发起请求时）：清空旧
+// 歌词并显示加载中；AI 标题覆盖暂保留，等结果到达统一更新/清除。
+func (m homeModel) setLyricsLoading() homeModel {
+	m.lyrics = nil
+	m.lyricsState = lyricsLoading
+	m.currentLine = -1
+	m.lyricSwitchAt = time.Time{}
+	m.lastPosition = 0
+	m.lyricView.SetContent("")
+	m.lyricOffset = 0
+	return m.rebuildMiddleCache()
+}
+
 // shiftLyrics 把当前歌词所有行时间戳整体平移 delta（负值 clamp 到 0），
 // 按新时间重算当前高亮行（行变化时更新 lyricshm 输出、视口与中间区缓存）。
 // 无歌词/未同步时原样返回。

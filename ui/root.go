@@ -179,11 +179,24 @@ type openAddPickerMsg struct {
 // 歌名/歌手（空 = 无 AI 信息，展示回落原始标题）。
 type lyricsResultMsg struct {
 	trackID string
+	seq     int // 歌词请求代际（seq=0 兼容测试/旧消息；非 0 须等于当前代际）
+	kind    lyricsRequestKind
 	lyrics  *lyrics.Lyrics
 	title   string
 	artist  string
 	err     error
 }
+
+// lyricsRequestKind 歌词请求来源：Auto = 切歌/恢复自动加载；Refresh =
+// 首页 Ctrl+Shift+I（从 AI 重新分析 title）；Manual = 首页 Ctrl+Shift+O
+// （手动输入歌名/歌手，不经 AI）。
+type lyricsRequestKind int
+
+const (
+	lyricsRequestAuto lyricsRequestKind = iota
+	lyricsRequestRefresh
+	lyricsRequestManual
+)
 
 // coverResultMsg 封面异步下载结果。
 type coverResultMsg struct {
@@ -342,14 +355,17 @@ var fallbackWaitTimeout = 90 * time.Second
 // Model 顶层模型：持有共享播放状态、播放队列与五个页面，负责全局按键、
 // 页面切换、服务调用与结果路由。
 type Model struct {
-	player  player.Player
-	lyrics  lyrics.Fetcher
-	cover   *cover.Fetcher
-	history *history.Store
-	queue   *queue.Queue
-	session *session.Store
-	pl      *playlists.Store
-	yt      *ytm.Client // YT Music 同步客户端；nil = 未集成（测试/降级）
+	player player.Player
+	lyrics lyrics.Fetcher
+	// lyricsSeq 歌词请求代际：每次发起歌词请求自增，结果消息携带发起时的
+	// 代际；过期结果（手动/刷新/换曲后旧请求）丢弃，避免旧响应覆盖新结果。
+	lyricsSeq int
+	cover     *cover.Fetcher
+	history   *history.Store
+	queue     *queue.Queue
+	session   *session.Store
+	pl        *playlists.Store
+	yt        *ytm.Client // YT Music 同步客户端；nil = 未集成（测试/降级）
 
 	// ytdlpConfigured 是否已配置 yt-dlp cookie/headers（main 组装时注入）：
 	// 未配置时取流风控类失败（YouTube 403/风控）的提示附加 YT Music 登录引导。
@@ -428,7 +444,8 @@ type Model struct {
 	queuePage   queueModel
 	plPage      playlistModel
 
-	plPicker *plPickerModel // 全局 a 键“添加到”选择器；nil = 未打开
+	plPicker   *plPickerModel   // 全局 a 键“添加到”选择器；nil = 未打开
+	lyricInput *lyricQueryModel // 首页 Ctrl+Shift+O 手动歌词输入框；nil = 未打开
 
 	onTrack func(*model.Track) // 外部消费者（MPRIS）感知当前曲目；nil 安全
 
@@ -1165,10 +1182,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if err := m.player.SetLoop(m.queue.Mode() == queue.RepeatOne); err != nil {
 			m, loopCmd = m.showToast("设置循环失败: "+err.Error(), toastError)
 		}
+		m.lyricsSeq++
+		seq := m.lyricsSeq
 		m, tcmd := m.armSpinnerTick() // 恢复加载进行中：启动 tick 链（加载中派生 + 歌词 spinner）
 		return m, tea.Batch(
 			loopCmd,
-			fetchLyricsCmd(m.lyrics, *m.state.Track),
+			fetchLyricsCmd(m.lyrics, *m.state.Track, seq, lyricsRequestAuto),
 			fetchCoverCmd(m.cover, *m.state.Track),
 			tcmd,
 		)
@@ -1212,16 +1231,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case lyricsResultMsg:
-		// 过期结果（已切歌）丢弃
-		if m.state.Track != nil && msg.trackID == m.state.Track.ID {
+		// 过期结果（已切歌/歌词请求代际落后）丢弃：手动刷新或切歌后，
+		// 旧请求的响应不得覆盖新结果。
+		if m.state.Track != nil && msg.trackID == m.state.Track.ID &&
+			(msg.seq == 0 || msg.seq == m.lyricsSeq) {
 			// 非 NotFound 错误（lrclib 超时/服务端错误）打日志便于诊断：
 			// AI 识别失败已在 lyrics 包打印，此处覆盖 lrclib 链。
 			if msg.err != nil && !errors.Is(msg.err, lyrics.ErrNotFound) {
 				logger.Warn("歌词拉取失败（多源歌词链）: %v", msg.err)
 			}
 			m.home = m.home.setLyrics(msg.err, msg.lyrics)
-			if msg.err == nil && msg.title != "" {
-				// AI 识别结果：全局展示覆盖（控制栏/状态栏/队列当前项）
+			// 用户主动刷新/手动指定：标题覆盖始终以最新结果为准（空 = 清除
+			// 旧覆盖，避免刷新后残留旧 AI 标题）；自动加载维持原行为（有 AI
+			// 清洗结果才覆盖）。
+			if msg.kind != lyricsRequestAuto || (msg.err == nil && msg.title != "") {
+				// AI/手动识别结果：全局展示覆盖（控制栏/状态栏/队列当前项）
 				// + MPRIS 回调（onTrack 以清洗后曲目副本重发；mpris 服务端
 				// 仅 TrackStartedEvent 发布元数据，实际保持原始标题，见 19.8）。
 				m.home = m.home.setAITrack(msg.title, msg.artist)
@@ -1229,7 +1253,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m = m.syncQueueViews() // 队列页立即重建当前项展示（不依赖下次队列事件）
 				if m.onTrack != nil && m.state.Track != nil {
 					t := *m.state.Track
-					t.Title, t.Artist = msg.title, msg.artist
+					if msg.title != "" {
+						t.Title, t.Artist = msg.title, msg.artist
+					}
 					m.onTrack(&t)
 				}
 			}
@@ -1320,12 +1346,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			picker := m.plPicker.setSize(msg.Width, msg.Height-4)
 			m.plPicker = &picker
 		}
+		if m.lyricInput != nil {
+			q := m.lyricInput.setSize(msg.Width, msg.Height-4)
+			m.lyricInput = &q
+		}
 		return m, nil
 
 	case tea.MouseMsg:
 		return m.onMouse(msg)
 
 	case tea.KeyPressMsg:
+		// 手动歌词输入框打开时：所有按键交给输入框（Enter 提交后发起获取，
+		// Esc 取消关闭）。
+		if m.lyricInput != nil {
+			q, cmd := m.lyricInput.Update(msg)
+			if q.closed {
+				m.lyricInput = nil
+				if q.submitted {
+					m2, fcmd := m.startManualLyrics(q.queryTitle, q.queryArtist)
+					return m2, tea.Batch(cmd, fcmd)
+				}
+				return m, cmd
+			}
+			m.lyricInput = &q
+			return m, cmd
+		}
 		// 选择器打开时：所有按键交给选择器（完成/取消时带回成功提示并刷新列表页）。
 		if m.plPicker != nil {
 			var cmd tea.Cmd
@@ -1343,6 +1388,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.plPicker = &picker
 			return m, cmd
+		}
+		// 首页歌词快捷操作（Ctrl+I/O/P）：按物理键位匹配，兼容部分
+		// 终端把字母以大写 Text 上报（msg.String() 会返回 "B" 而非组合键名）。
+		if key := ctrlShiftLyricKey(msg); key != "" {
+			if m.current != pageHome {
+				return m.delegate(msg)
+			}
+			switch key {
+			case "ctrl+shift+i":
+				// 从 AI 分析 title 开始重新获取歌词
+				return m.startRefreshLyrics()
+			case "ctrl+shift+o":
+				// 弹窗手动输入歌手/歌名后获取歌词（不经 AI）
+				return m.openLyricsInput()
+			case "ctrl+shift+p":
+				// 删除当前歌曲歌词缓存并清空展示
+				return m.deleteCurrentLyrics()
+			}
 		}
 		switch msg.String() {
 		case "tab":
@@ -1440,7 +1503,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // 临时显示、消失后恢复（不参与布局，行数不变）。
 func (m Model) View() tea.View {
 	var body string
-	if m.plPicker != nil {
+	if m.lyricInput != nil {
+		body = m.lyricInput.view()
+	} else if m.plPicker != nil {
 		body = m.plPicker.view()
 	} else {
 		switch m.current {
@@ -1459,7 +1524,7 @@ func (m Model) View() tea.View {
 	body = m.padBody(body)
 	out := "\n" + m.tabBar() + "\n" + body + "\n" + m.statusBarView()
 	out = m.overlayToast(out)
-	if m.plPicker == nil && m.current == pageHome && m.home.state.Track != nil &&
+	if m.lyricInput == nil && m.plPicker == nil && m.current == pageHome && m.home.state.Track != nil &&
 		m.home.kittyPayload != "" && !m.home.coverFallback && !m.home.coverHidden() {
 		// Ultraviolet consumes the leading graphics commands separately from the text grid.
 		out = m.home.kittyPayload + out
@@ -2231,10 +2296,12 @@ func (m Model) beginPlay(track model.Track) (Model, tea.Cmd) {
 		m, loopCmd = m.showToast("设置循环失败: "+err.Error(), toastError)
 	}
 	m, tcmd := m.armSpinnerTick() // 加载开始（loadingSince + 歌词加载中）：启动 tick 链
+	m.lyricsSeq++
+	seq := m.lyricsSeq
 	return m.syncQueueViews(), tea.Batch(
 		loopCmd,
 		cacheDoneCmd,
-		fetchLyricsCmd(m.lyrics, track),
+		fetchLyricsCmd(m.lyrics, track, seq, lyricsRequestAuto),
 		fetchCoverCmd(m.cover, track),
 		addHistoryCmd(m.history, track),
 		tcmd,
@@ -2314,16 +2381,60 @@ func resumeCmd(m Model) tea.Cmd {
 	}
 }
 
-func fetchLyricsCmd(c lyrics.Fetcher, track model.Track) tea.Cmd {
+// lyricsBudget 单次歌词请求总预算（AI 识别 + 严格重查 + 兜底 + 纯文本）。
+const lyricsBudget = 40 * time.Second
+
+func fetchLyricsCmd(c lyrics.Fetcher, track model.Track, seq int, kind lyricsRequestKind) tea.Cmd {
 	return func() tea.Msg {
 		// 40s 总预算：AI 识别（子预算 25s，大模型首 token 慢——实测
 		// qwen3.7-plus 11.4s，高峰期 20s+）+ 严格重查 + 确定性兜底。
 		// 曾用 10s：AI 请求在等待期被掐断，识别永不成功（回归：
 		// ai.jsonl 无记录）。
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lyricsBudget)
 		defer cancel()
-		res, err := c.Fetch(ctx, track)
-		return lyricsResultMsg{trackID: track.ID, lyrics: res.Lyrics, title: res.Title, artist: res.Artist, err: err}
+		var res lyrics.FetchResult
+		var err error
+		switch kind {
+		case lyricsRequestRefresh:
+			// 强制刷新：优先调用 Refresher（EnhancedClient 清除 AI/LRC 缓存后
+			// 从 AI 分析 title 开始）；未实现时退化为普通重新获取。
+			if r, ok := c.(lyrics.Refresher); ok {
+				res, err = r.Refresh(ctx, track)
+			} else {
+				res, err = c.Fetch(ctx, track)
+			}
+		default:
+			res, err = c.Fetch(ctx, track)
+		}
+		return lyricsResultMsg{trackID: track.ID, seq: seq, kind: kind, lyrics: res.Lyrics, title: res.Title, artist: res.Artist, err: err}
+	}
+}
+
+// fetchLyricsManualCmd 按手动输入的歌名/歌手获取歌词（不经 AI）。
+// 结果始终携带手动输入值作为展示标题/歌手（即使未找到歌词/请求失败），
+// 让用户输入的正确信息立即体现在界面。
+func fetchLyricsManualCmd(c lyrics.Fetcher, track model.Track, title, artist string, seq int) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), lyricsBudget)
+		defer cancel()
+		var res lyrics.FetchResult
+		var err error
+		if mf, ok := c.(lyrics.ManualFetcher); ok {
+			res, err = mf.FetchManual(ctx, track, title, artist)
+		} else {
+			q := track
+			q.Title, q.Artist = title, artist
+			res, err = c.Fetch(ctx, q)
+		}
+		return lyricsResultMsg{
+			trackID: track.ID,
+			seq:     seq,
+			kind:    lyricsRequestManual,
+			lyrics:  res.Lyrics,
+			title:   title,
+			artist:  artist,
+			err:     err,
+		}
 	}
 }
 
@@ -2556,7 +2667,7 @@ func emitClearHistory() tea.Cmd {
 func (m Model) onMouse(msg tea.MouseMsg) (Model, tea.Cmd) {
 	// 选择器打开时忽略一切鼠标事件（与“选择器打开时所有输入交给选择器”的语义一致）：
 	// 点击 Tab 栏/页面区域不得穿透改 m.current 或落到页面。
-	if m.plPicker != nil {
+	if m.plPicker != nil || m.lyricInput != nil {
 		return m, nil
 	}
 	mPos := msg.Mouse()
@@ -2683,6 +2794,93 @@ func (m Model) adjustLyricOffset(delta float64) (Model, tea.Cmd) {
 			delta, m.home.lyricOffset, len(m.home.lyrics.Lines))
 	}
 	return m.showToast(fmt.Sprintf("歌词偏移 %+.1fs", m.home.lyricOffset), toastInfo)
+}
+
+// ctrlShiftLyricKey 识别 Ctrl+Shift+I/O/P 三个首页歌词快捷键，返回统一小写
+// 按键名；非目标键返回空串。部分终端会把字母以大写 Text 上报（msg.String()
+// 会返回 "B"），故按 Keystroke() 物理键位判断并转小写匹配。
+func ctrlShiftLyricKey(msg tea.KeyPressMsg) string {
+	k := strings.ToLower(msg.Keystroke())
+	switch k {
+	case "ctrl+shift+i", "ctrl+shift+o", "ctrl+shift+p":
+		return k
+	}
+	return ""
+}
+
+// startRefreshLyrics 首页 Ctrl+Shift+I：从 AI 重新分析 title 获取歌词。
+// 清除旧歌词展示进入加载态并作废在途歌词请求（seq 自增），由 Refresher
+// 清缓存后重新识别；无 AI 配置时退化为确定性重新获取。
+func (m Model) startRefreshLyrics() (Model, tea.Cmd) {
+	if m.state.Track == nil {
+		return m.showToast("当前没有播放的歌曲", toastError)
+	}
+	if m.lyrics == nil {
+		return m.showToast("歌词服务不可用", toastError)
+	}
+	m.lyricsSeq++
+	seq := m.lyricsSeq
+	track := *m.state.Track
+	m.home = m.home.setLyricsLoading()
+	m, tcmd := m.armSpinnerTick()
+	return m, tea.Batch(tcmd, fetchLyricsCmd(m.lyrics, track, seq, lyricsRequestRefresh))
+}
+
+// startManualLyrics 首页 Ctrl+Shift+O 提交后：按手动输入的歌名/歌手获取
+// 歌词（跳过 AI）。同刷新路径一样进入加载态并作废在途请求。
+func (m Model) startManualLyrics(title, artist string) (Model, tea.Cmd) {
+	if m.state.Track == nil {
+		return m.showToast("当前没有播放的歌曲", toastError)
+	}
+	if m.lyrics == nil {
+		return m.showToast("歌词服务不可用", toastError)
+	}
+	m.lyricsSeq++
+	seq := m.lyricsSeq
+	track := *m.state.Track
+	m.home = m.home.setLyricsLoading()
+	m, tcmd := m.armSpinnerTick()
+	return m, tea.Batch(tcmd, fetchLyricsManualCmd(m.lyrics, track, title, artist, seq))
+}
+
+// openLyricsInput 首页 Ctrl+Shift+O：弹出歌手/歌名输入框，预填当前展示的
+// 歌名/歌手（AI 清洗结果优先，回落原始标题），便于直接修改。
+func (m Model) openLyricsInput() (Model, tea.Cmd) {
+	if m.state.Track == nil {
+		return m.showToast("当前没有播放的歌曲", toastError)
+	}
+	title, artist := m.home.cacheKey()
+	q, cmd := newLyricQueryModel(title, artist)
+	q = q.setSize(m.width, m.height)
+	m.lyricInput = &q
+	return m, cmd
+}
+
+// deleteCurrentLyrics 首页 Ctrl+Shift+P：删除当前歌曲的歌词缓存（AI 结果
+// 与 LRC 文件）并清空展示；同时作废在途歌词请求，避免旧结果把歌词填回来。
+func (m Model) deleteCurrentLyrics() (Model, tea.Cmd) {
+	if m.state.Track == nil {
+		return m.showToast("当前没有播放的歌曲", toastError)
+	}
+	track := *m.state.Track
+	title, artist := m.home.cacheKey()
+	var err error
+	if d, ok := m.lyrics.(lyrics.CacheDeleter); ok {
+		err = d.DeleteCache(track, title, artist)
+	}
+	m.lyricsSeq++
+	m.home = m.home.clearLyrics()
+	m.home = m.home.setAITrack("", "")
+	m.queuePage = m.queuePage.setAITrack("", "")
+	m = m.syncQueueViews()
+	if m.onTrack != nil {
+		m.onTrack(&track)
+	}
+	if err != nil {
+		logger.Warn("删除歌词缓存失败: %v", err)
+		return m.showToast("删除歌词缓存失败: "+err.Error(), toastError)
+	}
+	return m.showToast("已删除歌词缓存", toastSuccess)
 }
 
 // selectedTrack 返回当前页面选中的歌曲（供全局 a 键添加到播放列表）；

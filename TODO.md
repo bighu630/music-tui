@@ -217,3 +217,11 @@ position 1.47s→3.50s 递增；play-pause Paused⇄Playing 生效；position 10
 - [x] 修复 3：时长未知候选（QQ 联想接口）仅歌名+歌手双匹配才接受；AI 兜底时开放源改用 AI 清洗后的歌名/歌手
 - [x] 修复 4：QQ 旧搜索接口返回 500 / musicu 需登录，改用仍匿名可用的 smartbox 联想搜索（无时长）
 - [x] 测试：相关性/时长/未知时长用例新增，增强链路用例适配 ±3s；lyrics 包 -race 全绿
+
+## 首页歌词缓存操作快捷键（2026-12-26，用户需求）
+
+- [x] `Ctrl+Shift+I`：重新获取歌词——清除 AI 结果缓存与 LRC 缓存，从 AI 重新分析 title 开始完整重走（无 AI 时退化为确定性重取）
+- [x] `Ctrl+Shift+O`：弹窗输入歌手/歌名后获取歌词（跳过 AI）；命中后写入手动键 LRC 缓存与 AI 映射，下次同曲直接复用手动结果
+- [x] `Ctrl+Shift+P`：删除当前歌曲歌词缓存（AI 映射 + LRC 文件）并清空歌词/AI 标题展示
+- [x] 测试：lyrics 新增 Refresh/FetchManual/DeleteCache + 缓存 Set/Delete 单测；ui 新增三快捷键/弹窗校验/仅首页生效/过期代际丢弃测试
+- [x] 调整：AI/手动识别出歌曲信息后同步更新 MPRIS Metadata（SetTrack 对已广播的同曲 Metadata 立即重发；TrackStarted 前不提前广播）

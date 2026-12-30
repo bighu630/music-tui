@@ -174,6 +174,26 @@ func (c *aiCache) Put(key string, r AIResult) {
 	_ = c.appendLine(key, r)
 }
 
+// Set 覆盖存入结果（内存 + 原子重写文件）：手动指定歌名/歌手或强制重新
+// 识别时使用，新结果必须覆盖旧缓存（Put 的首次结果优先语义不适用）。
+func (c *aiCache) Set(key string, r AIResult) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[key] = r
+	return c.rewrite()
+}
+
+// Delete 删除指定 key 的缓存条目并原子重写文件；不存在时 no-op。
+func (c *aiCache) Delete(key string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[key]; !ok {
+		return nil
+	}
+	delete(c.m, key)
+	return c.rewrite()
+}
+
 // appendLine 追加一行 JSONL。
 func (c *aiCache) appendLine(key string, r AIResult) error {
 	data, err := json.Marshal(aiCacheLine{Key: key, IsSong: r.IsSong, Title: r.Title, Artist: r.Artist})

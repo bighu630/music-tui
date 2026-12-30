@@ -49,7 +49,7 @@ func (c *lrcCache) Get(title, artist string) (*Lyrics, bool) {
 // Put 缓存歌词（序列化为 LRC 文本，毫秒精度，ParseLRC 可无损回读）；
 // 无同步行不写文件。
 func (c *lrcCache) Put(title, artist string, ly *Lyrics) {
-	if ly == nil || len(ly.Lines) == 0 {
+	if ly == nil || ly.Plain || len(ly.Lines) == 0 {
 		return
 	}
 	base := c.baseName(title, artist)
@@ -59,6 +59,18 @@ func (c *lrcCache) Put(title, artist string, ly *Lyrics) {
 			int(ln.Time)/60, int(ln.Time)%60, millis(ln.Time), ln.Text)
 	}
 	_ = writeFileIfChanged(filepath.Join(c.dir, base+".lrc"), sb.String())
+}
+
+// Delete 删除指定 title/artist 的歌词缓存文件；文件不存在视为成功。
+func (c *lrcCache) Delete(title, artist string) error {
+	if c == nil {
+		return nil
+	}
+	err := os.Remove(filepath.Join(c.dir, c.baseName(title, artist)+".lrc"))
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("删除歌词缓存: %w", err)
+	}
+	return nil
 }
 
 // rewriteIfExists 把歌词内容的改写写回本地 LRC 缓存文件（时间偏移持久化）：

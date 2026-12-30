@@ -1146,7 +1146,7 @@ func TestIntegrationCloseWaitsForPump(t *testing.T) {
 // ---- 死锁与注入时序回归测试 ----
 
 // syncController 模拟 main.go 真实接线：controller.SetMode 触发 SyncMode
-//（ui 侧 applyMode→notifyModeChanged→SyncMode）。关键：SyncMode 必须等
+// （ui 侧 applyMode→notifyModeChanged→SyncMode）。关键：SyncMode 必须等
 // 回包之后执行——修复前 ui 在 applyMode（含 SyncMode→SetMust）完成前不
 // 回包，而 SetMust 要抢 D-Bus 侧 prop.Set 持有的锁，循环等待死锁；修复后
 // 先回包（callback 返回、prop.Set 释放锁）再执行 SyncMode。此处用独立
@@ -1172,8 +1172,8 @@ func (c *syncController) Len() int         { return c.inner.Len() }
 
 // TestLoopStatusSetNoDeadlock 全链路回归：客户端写 LoopStatus 时 controller.SetMode
 // 触发 SyncMode（main.go 真实接线），不得死锁。修复前 props.Set 永挂
-//（prop 锁 ↔ bubbletea reply 循环等待，reviewer 实证复现）：ui 在 applyMode
-//（→notifyModeChanged→SyncMode→SetMust）完成前不回包，D-Bus 侧 prop.Set
+// （prop 锁 ↔ bubbletea reply 循环等待，reviewer 实证复现）：ui 在 applyMode
+// （→notifyModeChanged→SyncMode→SetMust）完成前不回包，D-Bus 侧 prop.Set
 // 持锁等 reply，SetMust 抢同一把锁——循环等待。修复后先回包释放锁，
 // SyncMode 在 bubbletea goroutine 执行时锁已空闲。
 func TestLoopStatusSetNoDeadlock(t *testing.T) {
@@ -1250,5 +1250,46 @@ func TestSetControllerBeforeStartSyncsLater(t *testing.T) {
 	}
 	if got := fpr.GetMust(ifacePlayer, "CanGoNext"); got != true {
 		t.Errorf("CanGoNext = %v, want true（Len=3>1）", got)
+	}
+}
+
+// TestSetTrackRefreshesMetadataAfterTrackStarted AI 识别结果异步到达后 ui
+// 以同一 trackid 再次 SetTrack：已广播的 Metadata（TrackStarted 后）立即
+// 更新标题/歌手；TrackStarted 前不同曲目的 SetTrack 不提前广播。
+func TestSetTrackRefreshesMetadataAfterTrackStarted(t *testing.T) {
+	s := newTestServer()
+	fp := s.p.(*fakePlayer)
+	tr := &model.Track{ID: "vid1", Title: "原始标题", Artist: "频道", Duration: 100}
+
+	s.SetTrack(tr)
+	md := s.props.GetMust(ifacePlayer, "Metadata").(map[string]dbus.Variant)
+	if len(md) != 0 {
+		t.Fatalf("TrackStarted 前 SetTrack 不应广播 Metadata: %v", md)
+	}
+
+	fp.push(player.TrackStartedEvent{Duration: 100})
+	s.handleEvent(<-fp.events)
+	md = s.props.GetMust(ifacePlayer, "Metadata").(map[string]dbus.Variant)
+	if md["xesam:title"] != dbus.MakeVariant("原始标题") {
+		t.Fatalf("TrackStarted 后 Metadata title = %v, want 原始标题", md["xesam:title"])
+	}
+
+	// AI 识别出更准确的歌名/歌手：同 trackid 的 SetTrack 立即重发 Metadata。
+	cleaned := *tr
+	cleaned.Title, cleaned.Artist = "晴天", "周杰伦"
+	s.SetTrack(&cleaned)
+	md = s.props.GetMust(ifacePlayer, "Metadata").(map[string]dbus.Variant)
+	if md["xesam:title"] != dbus.MakeVariant("晴天") {
+		t.Errorf("AI 标题更新后 Metadata title = %v, want 晴天", md["xesam:title"])
+	}
+	if !reflect.DeepEqual(md["xesam:artist"], dbus.MakeVariant([]string{"周杰伦"})) {
+		t.Errorf("AI 标题更新后 Metadata artist = %v, want [周杰伦]", md["xesam:artist"])
+	}
+
+	// 新曲目（不同 trackid）在 TrackStarted 前 SetTrack 不得提前替换 Metadata。
+	s.SetTrack(&model.Track{ID: "vid2", Title: "下一首", Artist: "某人"})
+	md = s.props.GetMust(ifacePlayer, "Metadata").(map[string]dbus.Variant)
+	if md["xesam:title"] != dbus.MakeVariant("晴天") {
+		t.Errorf("新曲目 TrackStarted 前不应替换 Metadata，title = %v", md["xesam:title"])
 	}
 }

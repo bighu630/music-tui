@@ -219,3 +219,37 @@ func TestAICacheKeyNoCollision(t *testing.T) {
 		t.Errorf("键碰撞: %q == %q（title 的 | 与 artist 的 | 必须可区分）", a, b)
 	}
 }
+
+// TestAICacheSetOverwritesAndDelete Set 覆盖既有结果并落盘；Delete 删除后
+// 重建实例也不复现。
+func TestAICacheSetOverwritesAndDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ai.jsonl")
+	c, err := newAICache(path)
+	if err != nil {
+		t.Fatalf("newAICache: %v", err)
+	}
+	c.Put("K", AIResult{IsSong: true, Title: "旧", Artist: "旧歌手"})
+	if err := c.Set("K", AIResult{IsSong: true, Title: "新", Artist: "新歌手"}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if got, ok := c.Get("K"); !ok || got.Title != "新" || got.Artist != "新歌手" {
+		t.Fatalf("Set 后 Get = %+v, %v，want 覆盖为 新/新歌手", got, ok)
+	}
+	if err := c.Delete("K"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, ok := c.Get("K"); ok {
+		t.Error("Delete 后内存仍命中")
+	}
+	c2, err := newAICache(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if _, ok := c2.Get("K"); ok {
+		t.Error("Delete 后重建实例仍命中（文件未重写）")
+	}
+	// 删除不存在的键为 no-op。
+	if err := c.Delete("不存在"); err != nil {
+		t.Errorf("Delete 不存在键: %v", err)
+	}
+}

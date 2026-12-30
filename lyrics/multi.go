@@ -54,6 +54,29 @@ func (m *MultiClient) Fetch(ctx context.Context, track model.Track) (FetchResult
 	return FetchResult{}, ErrNotFound
 }
 
+// Refresh 实现 Refresher：MultiClient 没有本地缓存，直接重新获取。
+func (m *MultiClient) Refresh(ctx context.Context, track model.Track) (FetchResult, error) {
+	return m.Fetch(ctx, track)
+}
+
+// FetchManual 实现 ManualFetcher：按手动输入的歌名/歌手走确定性多源链
+// （不经 AI），返回结果携带手动输入值作为展示标题/歌手。
+func (m *MultiClient) FetchManual(ctx context.Context, track model.Track, title, artist string) (FetchResult, error) {
+	q := track
+	q.Title, q.Artist = title, artist
+	res, err := m.Fetch(ctx, q)
+	if err != nil {
+		return FetchResult{Title: title, Artist: artist}, err
+	}
+	res.Title, res.Artist = title, artist
+	return res, nil
+}
+
+// DeleteCache 实现 CacheDeleter：MultiClient 无本地歌词缓存，no-op。
+func (m *MultiClient) DeleteCache(track model.Track, title, artist string) error {
+	return nil
+}
+
 // FetchSynced 并发查询 lrclib 确定性候选与各同步源（时长阈值 ±3s），
 // 返回首个命中；全未命中返回 ErrNotFound，lrclib 服务端错误透传。
 func (m *MultiClient) FetchSynced(ctx context.Context, track model.Track) (*Lyrics, error) {

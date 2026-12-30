@@ -314,3 +314,31 @@ func TestLRCCacheRemovesLegacyTXT(t *testing.T) {
 		t.Errorf("旧 .txt 未被清理: %v", err)
 	}
 }
+
+// TestLRCCacheDeleteAndPlainRejected Delete 删除已落盘歌词文件（不存在为
+// no-op）；纯文本歌词不写入缓存文件。
+func TestLRCCacheDeleteAndPlainRejected(t *testing.T) {
+	dir := t.TempDir()
+	c, err := newLRCCache(dir)
+	if err != nil {
+		t.Fatalf("newLRCCache: %v", err)
+	}
+	ly := &Lyrics{Lines: []LyricLine{{Time: 1, Text: "同步歌词"}}}
+	c.Put("晴天", "周杰伦", ly)
+	if _, ok := c.Get("晴天", "周杰伦"); !ok {
+		t.Fatal("前置: 缓存应命中")
+	}
+	c.Put("纯文本", "某人", &Lyrics{Plain: true, Lines: []LyricLine{{Text: "纯文本"}}})
+	if _, ok := c.Get("纯文本", "某人"); ok {
+		t.Error("纯文本歌词不应写入 LRC 缓存")
+	}
+	if err := c.Delete("晴天", "周杰伦"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, ok := c.Get("晴天", "周杰伦"); ok {
+		t.Error("Delete 后仍命中")
+	}
+	if err := c.Delete("晴天", "周杰伦"); err != nil {
+		t.Errorf("重复 Delete 应为 no-op: %v", err)
+	}
+}

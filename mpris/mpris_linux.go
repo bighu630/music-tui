@@ -131,7 +131,7 @@ type Server struct {
 	// EmitTrue 属性且 godbus set() 不做值比较——值未变时跳过 SetMust，防止
 	// handleEvent 每事件调 refreshNav（播放中 20fps）造成 ~40 次广播/秒。
 	// navSet 区分"从未广播过"（首次 must 广播，含初始 false 值）。
-	navSet atomic.Bool
+	navSet  atomic.Bool
 	canNext atomic.Bool
 	canPrev atomic.Bool
 }
@@ -230,12 +230,41 @@ func (s *Server) SetCoverCacheDir(dir string) {
 	s.mu.Unlock()
 }
 
-// SetTrack 由 ui 在开始播放新曲目时回调（nil 表示当前无曲目，用于播放
-// 失败清理缓存）。MPRIS Metadata 在曲目结束后保留最后曲目（见 pump）。
+// SetTrack 由 ui 在开始播放新曲目或 AI/手动识别出更准确的歌名/歌手时回调
+// （nil 表示当前无曲目，用于播放失败清理缓存）。MPRIS Metadata 在曲目结束
+// 后保留最后曲目（见 pump）。
+//
+// 若该曲目的 Metadata 已经广播过（TrackStarted 之后，当前 Metadata 的
+// trackid 与 t 相同），立即重发以反映标题/歌手变化（AI 清洗结果异步到达）；
+// 曲目尚未开始播放（Metadata 仍为空或属于上一首）时不在 SetTrack 中广播，
+// Metadata 保持由 TrackStartedEvent 发布（避免先于播放状态提前改元数据）。
 func (s *Server) SetTrack(t *model.Track) {
 	s.mu.Lock()
 	s.track = t
 	s.mu.Unlock()
+	if t == nil || s.props == nil {
+		return
+	}
+	cur, ok := metadataTrackID(s.props.GetMust(ifacePlayer, "Metadata"))
+	if !ok || cur != trackIDPath(t.ID) {
+		return
+	}
+	s.RefreshMetadata()
+}
+
+// metadataTrackID 从已广播的 Metadata 字典取 mpris:trackid；未广播/类型
+// 不符返回 false。
+func metadataTrackID(v any) (dbus.ObjectPath, bool) {
+	md, ok := v.(map[string]dbus.Variant)
+	if !ok {
+		return "", false
+	}
+	tid, ok := md["mpris:trackid"]
+	if !ok {
+		return "", false
+	}
+	p, ok := tid.Value().(dbus.ObjectPath)
+	return p, ok
 }
 
 // SetController 注入队列控制器并初始化队列相关属性（LoopStatus/Shuffle/
@@ -615,7 +644,7 @@ func shouldEmitSeeked(last, current float64) bool {
 
 // metadataFor 构建 MPRIS Metadata 字典；nil 曲目返回空字典。artUrl 取值：
 // 1. coversDir 已注入且 cover.CachedPath 命中缓存 → 规范 file:// URI
-//（url.URL 构造，自动转义空格等特殊字符）；
+// （url.URL 构造，自动转义空格等特殊字符）；
 // 2. 否则 t.CoverURL 非空 → 原 HTTP URL（回退，保持现状）；
 // 3. 否则不设 artUrl。
 // 线程安全：coversDir 经 s.mu 读取（SetCoverCacheDir 并发写）。
@@ -650,7 +679,7 @@ func (s *Server) metadataFor(t *model.Track) map[string]dbus.Variant {
 // 前 artUrl 缺失；YouTube 原始 URL 常 404，缓存命中后应补发 file:// 路径）。
 // 约束：s.track 为 nil 或 props 为 nil 时直接返回；用 reflect.DeepEqual 比较
 // 新 Metadata 与 props.GetMust(ifacePlayer, "Metadata")，值未变跳过 SetMust
-//（EmitTrue 属性每次 SetMust 都广播 PropertiesChanged，防刷屏；无封面且无
+// （EmitTrue 属性每次 SetMust 都广播 PropertiesChanged，防刷屏；无封面且无
 // 缓存的本地歌曲下载失败后调用应零广播）。线程安全：s.mu 锁内取 track 指针
 // 副本，锁外 SetMust（与 handleEvent 同模式）。
 func (s *Server) RefreshMetadata() {
