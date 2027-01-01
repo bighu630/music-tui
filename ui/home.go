@@ -160,6 +160,9 @@ const (
 // 播放状态由 root 通过 syncState 推入，页面自身不持有服务。
 type homeModel struct {
 	player player.Player
+	// remoteSeek 客户端模式（Linux 拆分后）经 Backend 执行 seek；nil = 直接用
+	// 本地 player（非 Linux 本地模式）。
+	remoteSeek func(float64) tea.Cmd
 
 	width, height int
 
@@ -230,6 +233,15 @@ func newHomeModel(p player.Player) homeModel {
 // Init 首页无独立 cmd（spinner tick 由 root 统一驱动）。
 func (m homeModel) Init() tea.Cmd { return nil }
 
+// seek 执行 seek：客户端模式优先 remoteSeek（经 Backend），本地模式直接操作
+// player（语义同旧 seekCmd）。
+func (m homeModel) seek(target float64) tea.Cmd {
+	if m.remoteSeek != nil {
+		return m.remoteSeek(target)
+	}
+	return seekCmd(m.player, target)
+}
+
 // Update 处理首页局部按键（←/→ seek、, 上一首、. 下一首，同时支持中文输入法
 // 下的全角标点 ，上一首 / 。下一首）与鼠标（进度条点击 seek、按钮行点击）；
 // 全局按键（空格等）由 root 处理。
@@ -249,7 +261,7 @@ func (m homeModel) Update(msg tea.Msg) (homeModel, tea.Cmd) {
 			}
 			// 乐观更新本地进度，使连续 seek 基于新位置（player 事件随后会校准）
 			m.state.Position = target
-			return m, seekCmd(m.player, target)
+			return m, m.seek(target)
 		case "right":
 			if m.state.Track == nil {
 				return m, nil
@@ -259,7 +271,7 @@ func (m homeModel) Update(msg tea.Msg) (homeModel, tea.Cmd) {
 				target = m.state.Duration
 			}
 			m.state.Position = target
-			return m, seekCmd(m.player, target)
+			return m, m.seek(target)
 		case ",", "，":
 			if m.state.Track == nil {
 				return m, nil
@@ -306,7 +318,7 @@ func (m homeModel) Update(msg tea.Msg) (homeModel, tea.Cmd) {
 				}
 				barW := m.progressBarWidth()
 				if mPos.X >= 0 && mPos.X < barW {
-					return m, seekCmd(m.player, progressClickPercent(mPos.X, barW)*m.state.Duration)
+					return m, m.seek(progressClickPercent(mPos.X, barW) * m.state.Duration)
 				}
 				return m, nil
 			case pageY == m.height-1:

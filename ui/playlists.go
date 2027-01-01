@@ -13,6 +13,7 @@ import (
 
 	"music-tui/model"
 	"music-tui/playlists"
+	"music-tui/proto"
 	"music-tui/ytm"
 )
 
@@ -865,10 +866,14 @@ func (p playlistModel) ytLoginMethodLabel() string {
 // "＋ 新建列表"项；Enter 直接加入，或进入命名输入新建列表。
 // 选择器直接持有 store 完成加入/创建，关闭时把成功提示交给 root 展示。
 type plPickerModel struct {
-	pl    *playlists.Store
-	list  list.Model
-	input textinput.Model
-	track model.Track
+	pl *playlists.Store
+	// backend 非 nil = 客户端模式（Linux 拆分）：列表/加曲操作经 Backend，
+	// lists 为构造时从快照取的列表（p.pl 为 nil）。
+	backend proto.Backend
+	lists   []playlists.List
+	list    list.Model
+	input   textinput.Model
+	track   model.Track
 	// tracks/title 支持整列表批量添加（搜索页播放列表/歌手分组按 a）：
 	// 单曲添加时 tracks 只有一首，title 为空。
 	tracks []model.Track
@@ -888,6 +893,20 @@ func newPlPicker(pl *playlists.Store, track model.Track) *plPickerModel {
 
 // newPlPickerTracks 用一批歌曲构造选择器（整列表添加/新建本地列表）。
 func newPlPickerTracks(pl *playlists.Store, tracks []model.Track, title string) *plPickerModel {
+	return newPlPickerTracksInternal(pl, nil, nil, tracks, title)
+}
+
+// newPlPickerClient 客户端模式单曲添加选择器（后端操作 + 快照列表）。
+func newPlPickerClient(b proto.Backend, lists []playlists.List, track model.Track) *plPickerModel {
+	return newPlPickerTracksInternal(nil, b, lists, []model.Track{track}, "")
+}
+
+// newPlPickerTracksClient 客户端模式批量添加选择器。
+func newPlPickerTracksClient(b proto.Backend, lists []playlists.List, tracks []model.Track, title string) *plPickerModel {
+	return newPlPickerTracksInternal(nil, b, lists, tracks, title)
+}
+
+func newPlPickerTracksInternal(pl *playlists.Store, b proto.Backend, lists []playlists.List, tracks []model.Track, title string) *plPickerModel {
 	delegate := list.NewDefaultDelegate()
 	delegate.Styles.NormalTitle = delegate.Styles.NormalTitle.Foreground(lipgloss.Color("252"))
 	delegate.Styles.DimmedTitle = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Padding(0, 0, 0, 2)
@@ -906,7 +925,15 @@ func newPlPickerTracks(pl *playlists.Store, tracks []model.Track, title string) 
 	ti := textinput.New()
 	ti.Placeholder = "新列表名，Enter 创建并加入"
 	ti.CharLimit = 60
-	p := &plPickerModel{pl: pl, list: l, input: ti, tracks: append([]model.Track(nil), tracks...), title: title}
+	p := &plPickerModel{
+		pl:      pl,
+		backend: b,
+		lists:   append([]playlists.List(nil), lists...),
+		list:    l,
+		input:   ti,
+		tracks:  append([]model.Track(nil), tracks...),
+		title:   title,
+	}
 	if len(tracks) > 0 {
 		p.track = tracks[0]
 	}
@@ -951,10 +978,35 @@ func (p plPickerModel) emitAppend() tea.Cmd {
 	return func() tea.Msg { return tracksAppendMsg{tracks: tracks} }
 }
 
+// addTo 把本批歌曲加入已有列表（客户端模式经 Backend，本地模式直接操作 store）。
+func (p plPickerModel) addTo(name string) error {
+	if p.backend != nil {
+		return p.backend.PlaylistAddTracks(name, p.allTracks())
+	}
+	return p.pl.AddTracks(name, p.allTracks())
+}
+
+// createListAndAdd 新建列表并加入本批歌曲（客户端模式经 Backend）。
+func (p plPickerModel) createListAndAdd(name string) error {
+	if p.backend != nil {
+		if err := p.backend.PlaylistCreate(name); err != nil {
+			return err
+		}
+		return p.backend.PlaylistAddTracks(name, p.allTracks())
+	}
+	if _, err := p.pl.Create(name); err != nil {
+		return err
+	}
+	return p.pl.AddTracks(name, p.allTracks())
+}
+
 // refreshItems 从 store 重建列表项：首项固定"▶ 下一首播放"（默认选中），
 // 第二项"▶ 当前播放队列"（追加到队尾），中间各播放列表，末尾固定"＋ 新建列表"。
 func (p *plPickerModel) refreshItems() {
-	lists := p.pl.Lists()
+	lists := p.lists
+	if p.backend == nil && p.pl != nil {
+		lists = p.pl.Lists()
+	}
 	items := make([]list.Item, 0, len(lists)+3)
 	items = append(items, pickerQueueNextItem{})
 	items = append(items, pickerQueueItem{})
@@ -1015,11 +1067,7 @@ func (p plPickerModel) Update(msg tea.Msg) (plPickerModel, tea.Cmd) {
 					p.err = "列表名不能为空"
 					return p, nil
 				}
-				if _, err := p.pl.Create(name); err != nil {
-					p.err = err.Error()
-					return p, nil
-				}
-				if err := p.pl.AddTracks(name, p.allTracks()); err != nil {
+				if err := p.createListAndAdd(name); err != nil {
 					p.err = err.Error()
 					return p, nil
 				}
@@ -1050,7 +1098,7 @@ func (p plPickerModel) Update(msg tea.Msg) (plPickerModel, tea.Cmd) {
 				p.closed = true
 				return p, p.emitAppend()
 			case pickerListItem:
-				if err := p.pl.AddTracks(it.name, p.allTracks()); err != nil {
+				if err := p.addTo(it.name); err != nil {
 					p.err = err.Error()
 					return p, nil
 				}

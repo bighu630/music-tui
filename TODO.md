@@ -1,5 +1,21 @@
 # music-tui 实现阶段任务清单（Subagent-Driven Development）
 
+## MPRIS 后台守护进程拆分（2027-01-01）
+
+- [x] 设计文档：`docs/superpowers/specs/2027-01-01-mpris-daemon-design.md`
+- [x] 抽取独立 engine 包（播放状态机 + 缓存兜底/重试/卡住/会话/历史/preload 测试）
+- [x] proto Backend / service 聚合层 / IPC（Unix socket + NDJSON、多客户端、合并/背压）
+- [x] Linux main：`--daemon`、锁/socket/owner 管道、TUI 连接/拉起/同步退出
+- [x] MPRIS 装配：engine controller、曲目元数据、模式投影、标题覆盖、封面刷新
+- [x] 启动默认暂停：mpv 初始暂停 + MPRIS 启动提前到会话恢复前 +
+      PlaybackStatus 按活动曲目/真实暂停态投影（TrackStarted 不再强制 Playing）
+- [x] 歌词获取（多源 + AI 增强/缓存/标题覆盖）迁入 daemon：TUI 经 Data.Lyrics
+      消费，歌词操作改走 IPC；MPRIS 标题覆盖由歌词结果驱动
+- [x] ui Linux 客户端模式：Backend 命令转发、快照应用、歌词/封面本地触发
+- [x] 冒烟：pty + dbus-run-session 验证拉起/接管/MPRIS 注册/退出清理；
+      IPC 队列/歌单/模式操作
+- [ ] 后续：非 Linux 迁移到同一 Backend 架构；engine 与旧 ui 本地实现收口
+
 - [x] Task 1: 项目初始化 ✅
 - [x] Task 2: model 包 ✅
 - [x] Task 3: lyrics 包 ✅（3 轮审查）

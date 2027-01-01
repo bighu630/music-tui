@@ -26,6 +26,7 @@ import (
 	"music-tui/player"
 	"music-tui/playlists"
 	"music-tui/preload"
+	"music-tui/proto"
 	"music-tui/queue"
 	"music-tui/search"
 	"music-tui/session"
@@ -373,6 +374,18 @@ type Model struct {
 
 	cache            *cache.Manager // 音频缓存（命中优先本地文件；未命中后台下载）
 	playingFromCache bool           // 当前曲目是否播放自缓存文件（LoadFailed 时据此移除损坏条目）
+	// backend 非 nil = 客户端模式（Linux 拆分后 TUI 只经 Backend 操作后台）。
+	// nil = 本地模式（非 Linux 进程内现状，保留旧播放代码路径）。
+	backend       proto.Backend
+	backendEvents <-chan proto.Event
+	// 客户端模式播放轮次跟踪：PlayGen 或曲目变化时重置首页并触发歌词/封面拉取
+	// （对应本地模式 beginPlay 里的前端副作用）。
+	clientLastPlayGen int
+	clientLastTrackID string
+	// 客户端模式歌词展示状态：歌词获取/AI 识别由 daemon 负责，经 Data.Lyrics
+	// 推送；clientLyricsRev 记录已应用版本，避免无关 Data 变化时重放歌词。
+	clientLyricsRev uint64
+	lastLyrics      *proto.LyricsState
 	// preloader 预加载调度器：队列播放时自动预下载"即将播放的下一首"到缓存
 	//（TrackStarted 后触发，队列/模式/播放状态变更时联动重算；缓存未配置时 no-op）
 	preloader *preload.Scheduler
@@ -589,6 +602,10 @@ func (m Model) refreshPreload() {
 // 存在已保存会话时追加续播恢复 cmd（PlayPaused 静默加载并定位）。
 // （不用包级 spinner.Tick：bubbles v1.0.0 的包级 Tick 无延时，会形成忙循环。）
 func (m Model) Init() tea.Cmd {
+	if m.backend != nil {
+		// 客户端模式：不启动本地播放器/MPRIS 事件链，只订阅后台事件。
+		return waitBackendEvent(m.backendEvents)
+	}
 	cmds := []tea.Cmd{waitForPlayerEvents(m.player), subscribeMprisReqs(m.mprisCtrl.reqs)}
 	if m.resume != nil {
 		cmds = append(cmds, resumeCmd(m))
@@ -601,7 +618,17 @@ func (m Model) Init() tea.Cmd {
 // Update 全局消息路由：先处理播放器事件/服务结果/全局按键，
 // 其余消息委托给当前页面。
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// 客户端模式：播放/队列/历史/歌单/YTM 等副作用消息统一转发给 Backend，
+	// 本地模式（backend == nil）走下方原有实现（非 Linux 保持现状）。
+	if m.backend != nil {
+		if handled, m2, cmd := m.handleClientMsg(msg); handled {
+			return m2, cmd
+		}
+	}
 	switch msg := msg.(type) {
+	case backendEventMsg:
+		return m.onBackendEvent(msg.ev)
+
 	case playerEventMsg:
 		return m.onPlayerEvent(msg)
 
@@ -1206,9 +1233,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.play {
+			if m.backend != nil {
+				if err := m.backend.PlayTracks(msg.tracks, 0, msg.title); err == nil {
+					m.current = pageHome
+				}
+				return m, nil
+			}
 			return m.startPlayList(msg.tracks, msg.title)
 		}
 		if msg.add {
+			if m.backend != nil {
+				m.plPicker = newPlPickerTracksClient(m.backend, m.plPage.lists, msg.tracks, msg.title)
+				return m, nil
+			}
 			m.plPicker = newPlPickerTracks(m.pl, msg.tracks, msg.title)
 		}
 		return m, nil
@@ -1223,9 +1260,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.play {
+			if m.backend != nil {
+				if err := m.backend.PlayTracks(msg.tracks, 0, msg.title); err == nil {
+					m.current = pageHome
+				}
+				return m, nil
+			}
 			return m.startPlayList(msg.tracks, msg.title)
 		}
 		if msg.add {
+			if m.backend != nil {
+				m.plPicker = newPlPickerTracksClient(m.backend, m.plPage.lists, msg.tracks, msg.title)
+				return m, nil
+			}
 			m.plPicker = newPlPickerTracks(m.pl, msg.tracks, msg.title)
 		}
 		return m, nil
@@ -1267,8 +1314,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.home = m.home.setCover(msg.trackID, msg.path, msg.err)
 			// 封面异步下载完成且成功：通知 MPRIS 重发 Metadata（首帧广播时
 			// 缓存可能尚未就绪，此处补发带 file:// 缓存路径的 artUrl）。
-			if msg.err == nil && m.onCoverReady != nil {
-				m.onCoverReady()
+			if msg.err == nil {
+				if m.backend != nil {
+					_ = m.backend.RefreshMetadata()
+				} else if m.onCoverReady != nil {
+					m.onCoverReady()
+				}
 			}
 		}
 		return m, nil
@@ -1383,7 +1434,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmd = tea.Batch(cmd, tcmd) // Batch 跳过 nil
 				}
 				m.plPicker = nil
-				m.plPage = m.plPage.setLists(m.pl.Lists())
+				if m.backend == nil {
+					m.plPage = m.plPage.setLists(m.pl.Lists())
+				}
 				return m, cmd
 			}
 			m.plPicker = &picker
@@ -1479,6 +1532,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, cmd
 			}
 			m.hoverTab = -1 // 打开选择器时清除悬停高亮（打开期间鼠标事件被忽略，防残留）
+			if m.backend != nil {
+				m.plPicker = newPlPickerClient(m.backend, m.plPage.lists, track)
+				return m, nil
+			}
 			m.plPicker = newPlPicker(m.pl, track)
 			return m, nil
 		case "ctrl+shift+up":
@@ -2331,6 +2388,10 @@ func (m Model) notifyTrack(t *model.Track) {
 // saveSession 把当前播放会话写入磁盘（尽力而为，失败仅记日志）。
 // 无播放中曲目时删除会话文件（会话自然结束，避免恢复陈旧状态）。
 func (m Model) saveSession() {
+	if m.backend != nil {
+		// 会话由后台持有并保存；客户端不写本地会话文件。
+		return
+	}
 	if m.state.Track == nil {
 		if err := m.session.Clear(); err != nil {
 			logger.Warn("清除会话失败: %v", err)
@@ -2526,6 +2587,10 @@ func (m Model) applyMode(mode queue.Mode) (Model, tea.Cmd) {
 // cycleMode 三态循环切换播放模式：Sequential→Shuffle→RepeatOne→Sequential。
 // 首页模式按钮（toggleModeMsg）与队列页 s 键（queueModeMsg）共用。
 func (m Model) cycleMode() (Model, tea.Cmd) {
+	if m.backend != nil {
+		_ = m.backend.CycleMode()
+		return m, nil
+	}
 	var next queue.Mode
 	switch m.queue.Mode() {
 	case queue.Sequential:
@@ -2549,6 +2614,10 @@ func (m Model) notifyModeChanged() {
 // togglePlay 全局空格：播放中→暂停；已结束/出错→重播同曲（ended）；
 // 暂停→继续；未播放时忽略。
 func (m Model) togglePlay() (Model, tea.Cmd) {
+	if m.backend != nil {
+		_ = m.backend.TogglePlay()
+		return m, nil
+	}
 	if m.ended {
 		return m.restartSameTrack()
 	}
@@ -2783,6 +2852,16 @@ func (m Model) adjustLyricOffset(delta float64) (Model, tea.Cmd) {
 		logger.Info("歌词偏移: 忽略——无同步歌词（state=%d）", m.home.lyricsState)
 		return m, nil // 静默忽略
 	}
+	if m.backend != nil {
+		// 歌词缓存写回由 daemon 执行；本地先平移用于即时展示，daemon 随后的
+		// Data.Lyrics 快照会带上累计 offset 与平移后的行（按 Rev 应用）。
+		if err := m.backend.LyricsShift(delta); err != nil {
+			logger.Warn("歌词偏移失败: %v", err)
+			return m, nil
+		}
+		m.home = m.home.shiftLyrics(delta)
+		return m.showToast(fmt.Sprintf("歌词偏移 %+.1fs", m.home.lyricOffset), toastInfo)
+	}
 	m.home = m.home.shiftLyrics(delta)
 	if rw, ok := m.lyrics.(lyrics.CacheRewriter); ok {
 		title, artist := m.home.cacheKey()
@@ -2815,6 +2894,16 @@ func (m Model) startRefreshLyrics() (Model, tea.Cmd) {
 	if m.state.Track == nil {
 		return m.showToast("当前没有播放的歌曲", toastError)
 	}
+	if m.backend != nil {
+		// 歌词获取（含 AI 重新识别）由 daemon 执行。
+		if err := m.backend.LyricsRefresh(); err != nil {
+			m, cmd := m.showToast("歌词刷新失败: "+err.Error(), toastError)
+			return m, cmd
+		}
+		m.home = m.home.setLyricsLoading()
+		m, tcmd := m.armSpinnerTick()
+		return m, tcmd
+	}
 	if m.lyrics == nil {
 		return m.showToast("歌词服务不可用", toastError)
 	}
@@ -2831,6 +2920,16 @@ func (m Model) startRefreshLyrics() (Model, tea.Cmd) {
 func (m Model) startManualLyrics(title, artist string) (Model, tea.Cmd) {
 	if m.state.Track == nil {
 		return m.showToast("当前没有播放的歌曲", toastError)
+	}
+	if m.backend != nil {
+		// 手动歌名/歌手获取（跳过 AI）由 daemon 执行。
+		if err := m.backend.LyricsFetchManual(title, artist); err != nil {
+			m, cmd := m.showToast("歌词获取失败: "+err.Error(), toastError)
+			return m, cmd
+		}
+		m.home = m.home.setLyricsLoading()
+		m, tcmd := m.armSpinnerTick()
+		return m, tcmd
 	}
 	if m.lyrics == nil {
 		return m.showToast("歌词服务不可用", toastError)
@@ -2861,6 +2960,20 @@ func (m Model) openLyricsInput() (Model, tea.Cmd) {
 func (m Model) deleteCurrentLyrics() (Model, tea.Cmd) {
 	if m.state.Track == nil {
 		return m.showToast("当前没有播放的歌曲", toastError)
+	}
+	if m.backend != nil {
+		// 缓存删除与 MPRIS 标题恢复由 daemon 执行（Data 推送会带回清空后的状态）。
+		err := m.backend.LyricsDeleteCache()
+		m.home = m.home.clearLyrics()
+		m.home = m.home.setAITrack("", "")
+		m.queuePage = m.queuePage.setAITrack("", "")
+		m = m.syncQueueViews()
+		if err != nil {
+			logger.Warn("删除歌词缓存失败: %v", err)
+			m, cmd := m.showToast("删除歌词缓存失败: "+err.Error(), toastError)
+			return m, cmd
+		}
+		return m.showToast("已删除歌词缓存", toastSuccess)
 	}
 	track := *m.state.Track
 	title, artist := m.home.cacheKey()

@@ -44,7 +44,13 @@ func main() {
 	}
 }
 
+// run 平台分发：Linux 走 daemon 客户端/守护进程双模式（见 main_linux.go），
+// 其他平台保持进程内单实例现状（runLocal）。
 func run() error {
+	return runPlatform()
+}
+
+func runLocal() error {
 	// 0. 日志初始化：先默认 info（config 损坏/未加载也有日志），
 	// config 加载成功后调整级别
 	logger.Init(logger.LevelInfo)

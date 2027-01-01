@@ -126,6 +126,18 @@ type Server struct {
 
 	lastPos float64 // 上次 ProgressEvent 位置（秒），仅 pump goroutine 访问
 
+	// PlaybackStatus 推导状态（仅 pump goroutine/测试 handleEvent 访问）：
+	// active = 当前是否有活动曲目（TrackStarted 置 true，TrackEnded/Error 置 false）；
+	// playing = 播放器的真实播放态（StateEvent 驱动）。MPRIS PlaybackStatus 由二者
+	// 共同决定：无活动曲目 → Stopped；有活动曲目 → Playing/Paused。
+	// playbackStatus 记录上次写入值用于去重（EmitTrue 每次 SetMust 都会广播）。
+	// 关键：TrackStarted 不再无条件置 Playing——PlayPaused 恢复场景下文件已加载
+	// 但 mpv 仍暂停，必须报告 Paused，否则 MPRIS 客户端会误判并无法用
+	// PlayPause 恢复播放。
+	playbackStatus string
+	active         bool
+	playing        bool
+
 	// canNext/canPrev 上次广播的 CanGoNext/CanGoPrevious 值（原子：refreshNav
 	// 被 pump/SetController/D-Bus 回调并发调用）。CanGoNext/CanGoPrevious 是
 	// EmitTrue 属性且 godbus set() 不做值比较——值未变时跳过 SetMust，防止
@@ -138,7 +150,7 @@ type Server struct {
 
 // NewServer 创建 MPRIS 服务端（未连接总线，需调用 Start）。
 func NewServer(p playerLike) *Server {
-	return &Server{p: p}
+	return &Server{p: p, playbackStatus: "Stopped"}
 }
 
 // Start 连接 session bus、注册服务名并导出对象。失败返回错误，
@@ -355,24 +367,46 @@ func (s *Server) handleEvent(ev player.Event) {
 		}
 		s.lastPos = e.Position
 	case player.StateEvent:
-		s.props.SetMust(ifacePlayer, "PlaybackStatus", playbackStatus(e.Playing))
+		// 无活动曲目时（mpv 空闲启动/之后）保留 Stopped，不因 mpv 的 pause=false
+		// 初值误报 Playing；有活动曲目时按真实暂停态投影。
+		s.playing = e.Playing
+		s.applyPlaybackStatus()
 	case player.TrackStartedEvent:
 		// 新曲目：位置归零并重置跳变基准，避免首帧误报 Seeked。
 		s.lastPos = 0
 		s.props.SetMust(ifacePlayer, "Position", int64(0))
-		s.props.SetMust(ifacePlayer, "PlaybackStatus", "Playing")
+		s.active = true
+		s.applyPlaybackStatus()
 		s.mu.Lock()
 		t := s.track
 		s.mu.Unlock()
 		s.props.SetMust(ifacePlayer, "Metadata", s.metadataFor(t))
 	case player.TrackEndedEvent:
 		// 按 MPRIS 惯例保留最后曲目的 Metadata，仅状态置 Stopped。
-		s.props.SetMust(ifacePlayer, "PlaybackStatus", "Stopped")
+		s.active = false
+		s.applyPlaybackStatus()
 	case player.ErrorEvent:
-		s.props.SetMust(ifacePlayer, "PlaybackStatus", "Stopped")
+		s.active = false
+		s.applyPlaybackStatus()
 	}
 	// 队列长度可能随播放推进变化：每次事件后刷新可跳转状态
 	s.refreshNav()
+}
+
+// applyPlaybackStatus 按“是否有活动曲目 + 播放器真实播放态”重算并写入
+// MPRIS PlaybackStatus（值未变跳过 SetMust，避免无意义 PropertiesChanged）。
+func (s *Server) applyPlaybackStatus() {
+	status := "Stopped"
+	if s.active {
+		status = playbackStatus(s.playing)
+	}
+	if s.playbackStatus == status {
+		return
+	}
+	s.playbackStatus = status
+	if s.props != nil {
+		s.props.SetMust(ifacePlayer, "PlaybackStatus", status)
+	}
 }
 
 // propertyMap 定义两个 MPRIS 接口的全部属性（godbus/prop 新 API）。

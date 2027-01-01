@@ -100,6 +100,30 @@ MUSIC_TUI_COVER=halfblocks music-tui  # 强制像素风（任何终端）
 
 启动后进入首页。顶部为页面标签，底部常驻状态栏（歌曲名 + 当前歌词行 + 播放状态）。
 
+### 后台守护进程与 MPRIS（Linux）
+
+Linux 版采用类似 mpd/mpc 的结构：**后台 daemon 持有 mpv、播放队列、播放状态、
+会话、历史、歌单、YT Music 同步与 MPRIS 服务**；TUI 只是前端（`--daemon` 模式则
+完全无界面）。
+
+- 直接运行 `music-tui`：优先连接已存在的后台；没有则自动拉起一个。
+  TUI 退出时只结束**自己拉起**的后台；独立启动的后台继续常驻播放。
+- 独立常驻：`music-tui --daemon`（可配合 systemd/`nohup` 等）。它忽略 SIGHUP，
+  `SIGINT`/`SIGTERM` 正常退出；期间 MPRIS 服务名
+  `org.mpris.MediaPlayer2.music-tui` 对系统媒体控件可用。
+- daemon 启动时默认暂停：mpv 启动即置暂停，恢复的会话也以暂停态加载；
+  MPRIS `PlaybackStatus` 会报告 `Paused`（无曲目空闲时为 `Stopped`），
+  此时媒体键/`PlayPause` 可正常恢复播放。
+- 歌词获取（多源确定性匹配 + 可选 AI 增强识别）、歌词缓存与 AI/手动标题
+  覆盖也在后台：多个 TUI 不会各自重复调用 AI，TUI 不在时 MPRIS 标题仍能
+  更新。TUI 负责歌词展示/滚动/偏移，`Ctrl+Shift+I/O/P` 等操作经 IPC 交给后台。
+- 允许多个 TUI 同时连接同一后台（Linux 下 TUI 不再持单实例锁），队列/进度/
+  歌单/历史同步显示；任意客户端的操作对所有客户端生效。
+- 若后台是由某个 TUI 自动拉起的，该 TUI 退出仍会结束后台（其他已连接客户端
+  会显示「后台已退出」并退出）；需要长期常驻请独立运行 `music-tui --daemon`。
+- Linux 下这些数据由后台持有，TUI 不再写本地会话文件；后台启动时自动恢复会话。
+- macOS / Windows 不拆分进程，保持单进程运行（也没有 MPRIS）。
+
 ### 全局键位
 
 | 键                                       | 功能                                       |
@@ -175,8 +199,9 @@ MUSIC_TUI_COVER=halfblocks music-tui  # 强制像素风（任何终端）
 | ------------------------------------------ | ----------------------------------------------------------------------------------------- |
 | 配置文件                                   | `~/.config/music-tui/config.json`                                                         |
 | 播放历史 / 会话 / 播放列表 / YT Music 登录 | `~/.config/music-tui/`（`history.json` / `session.json` / `playlists.json` / `ytm.json`） |
-| 音频缓存（含封面、歌词缓存）               | `~/.cache/music-tui/`                                                                     |
+| 音频缓存（含封面、歌词/AI 识别缓存）       | `~/.cache/music-tui/`                                                                     |
 | 日志                                       | `/tmp/music-tui.log`（自动轮转）                                                          |
+| Linux 后台运行目录                         | `$XDG_RUNTIME_DIR/music-tui/`（未设置时 `/tmp/music-tui-<uid>/`）：`daemon.sock` / `daemon.lock` / `daemon-start.log` |
 
 ## 进阶
 

@@ -613,18 +613,21 @@ func TestHandleEventStateAndLifecycle(t *testing.T) {
 	fp := s.p.(*fakePlayer)
 	fpr := s.props.(*fakeProps)
 
+	// 空队列/空闲时 mpv 的 pause=false 初值不应让 MPRIS 误报 Playing：
+	// 无活动曲目时保持 Stopped（daemon 初始 pause 修正前，旧实现这里会广播 Playing）。
 	fp.push(player.StateEvent{Playing: true})
 	s.handleEvent(<-fp.events)
-	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Playing" {
-		t.Errorf("status = %v, want Playing", got)
+	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Stopped" {
+		t.Errorf("无活动曲目 Playing 事件后 status = %v, want Stopped", got)
 	}
 	fp.push(player.StateEvent{Playing: false})
 	s.handleEvent(<-fp.events)
-	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Paused" {
-		t.Errorf("status = %v, want Paused", got)
+	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Stopped" {
+		t.Errorf("无活动曲目 Paused 事件后 status = %v, want Stopped", got)
 	}
 
-	// TrackStarted：metadata 来自缓存，Position 归零
+	// TrackStarted：metadata 来自缓存，Position 归零。此时 playing=false
+	// （PlayPaused 会话恢复场景：文件已加载但 mpv 仍暂停）→ 必须报告 Paused。
 	s.SetTrack(&model.Track{ID: "vid1", Title: "T", Artist: "A", Duration: 100, CoverURL: "http://c"})
 	fp.push(player.TrackStartedEvent{Duration: 100})
 	s.handleEvent(<-fp.events)
@@ -632,11 +635,23 @@ func TestHandleEventStateAndLifecycle(t *testing.T) {
 	if md["xesam:title"] != dbus.MakeVariant("T") {
 		t.Errorf("Metadata 未整包替换: %v", md)
 	}
-	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Playing" {
-		t.Errorf("TrackStarted 后 status = %v, want Playing", got)
+	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Paused" {
+		t.Errorf("暂停态 TrackStarted 后 status = %v, want Paused", got)
 	}
 	if got := fpr.GetMust(ifacePlayer, "Position"); got != int64(0) {
 		t.Errorf("TrackStarted 后 Position = %v, want 0", got)
+	}
+
+	// 真实播放态由 StateEvent 驱动：有活动曲目时 Playing/Paused 切换。
+	fp.push(player.StateEvent{Playing: true})
+	s.handleEvent(<-fp.events)
+	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Playing" {
+		t.Errorf("有活动曲目 Playing 事件后 status = %v, want Playing", got)
+	}
+	fp.push(player.StateEvent{Playing: false})
+	s.handleEvent(<-fp.events)
+	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Paused" {
+		t.Errorf("有活动曲目 Paused 事件后 status = %v, want Paused", got)
 	}
 
 	// 新曲目首帧进度不触发 Seeked（基准已重置）
@@ -655,6 +670,32 @@ func TestHandleEventStateAndLifecycle(t *testing.T) {
 	}
 	if got := fpr.GetMust(ifacePlayer, "Metadata").(map[string]dbus.Variant)["xesam:title"]; got != dbus.MakeVariant("T") {
 		t.Errorf("TrackEnded 后 Metadata 应保留: %v", got)
+	}
+}
+
+// TestPlayPauseAfterPausedTrackStartedResumes 回归：daemon 启动恢复会话时文件
+// 已加载但 mpv 暂停；TrackStarted 不得把 PlaybackStatus 写成 Playing，否则
+// MPRIS 客户端按 PlayPause 会误发 Pause，无法恢复播放。
+func TestPlayPauseAfterPausedTrackStartedResumes(t *testing.T) {
+	s := newTestServer()
+	fp := s.p.(*fakePlayer)
+	fpr := s.props.(*fakeProps)
+
+	s.SetTrack(&model.Track{ID: "vid1", Title: "T", Artist: "A", Duration: 100})
+	fp.push(player.TrackStartedEvent{Duration: 100})
+	s.handleEvent(<-fp.events)
+	if got := fpr.GetMust(ifacePlayer, "PlaybackStatus"); got != "Paused" {
+		t.Fatalf("暂停态 TrackStarted 后 status = %v, want Paused", got)
+	}
+
+	if err := s.PlayPause(); err != nil {
+		t.Fatalf("PlayPause: %v", err)
+	}
+	if !fp.hasCall("Resume") {
+		t.Error("PlaybackStatus=Paused 时 PlayPause 应转调 Resume")
+	}
+	if fp.hasCall("Pause") {
+		t.Error("PlaybackStatus=Paused 时 PlayPause 不应误转调 Pause")
 	}
 }
 
